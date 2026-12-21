@@ -1,0 +1,78 @@
+# Only Tunnel 0.1.4
+
+Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI 和 Agent-First Tool API，Tao / Wry 与 WebView2 承载离线界面，xterm.js 渲染终端。运行时无需 Node、Python 或 MCP。
+
+## 开始使用
+
+双击 only-tunnel.exe。系统需要 Microsoft Edge WebView2 Runtime。只允许同一 Windows 用户同时运行一个实例。
+
+可拖动顶部标签栏空白处移动窗口，双击切换最大化，右上角提供窗口控制。点击「新建分组」可先创建空分组。进入分组后可重命名或移除，移除分组会保留主机。新建或编辑主机可选择已有分组，也可以直接输入新名称。
+
+1. 在「主机」点击「新建主机」，输入地址、端口、用户名及密码，或填写本地私钥路径和对应口令。保存时需能访问该服务器。通过管理员或独立可信渠道核对 SHA256 主机密钥指纹后再确认。密钥变化会阻止认证，核实后可重新建档。
+2. 双击主机卡片打开终端，悬停可编辑、删除或打开 SFTP。终端标签、文件面板在页面切换时保留。命令片段可以插入当前终端，多行内容可能立即执行。
+3. 在 SSH 页点击「打开 SFTP」可在右侧显示同一主机的目录。优先复用该主机已打开的面板，没有时自动连接并进入远端默认目录。收起不会断开文件连接。如需断开，请进入 SFTP 页面关闭对应面板。在「SFTP」重复点击「连接主机」。每个面板独占一条 SSH 连接和一个当前目录。可重复打开同一主机。面板较多时水平滚动。
+4. 双击目录进入，双击 UTF-8 文本编辑。单击文件可在底栏下载、复制到另一面板、重命名或删除。跨主机复制经本机内存转发到目标面板当前目录。上传、下载和复制均拒绝覆盖已有文件。编辑保存允许确认后覆盖。传输中断可能留下不完整文件，请核验后处理。
+5. 「端口转发」提供本地 TCP 转发。仅绑定 127.0.0.1，目标地址从 SSH 主机访问。本机其他进程也可以访问监听端口。关闭窗口结束所有连接，删除主机记录不会主动关闭已打开的会话。
+
+## SSH 和编辑器剪贴板
+
+鼠标选中文字后自动复制到 Windows 剪贴板。右键在终端粘贴，编辑器右键替换选区或在点击位置插入文本。SSH 支持 Ctrl+V 和 Ctrl+Shift+V。Ctrl+C 有选区时复制，无选区时仍发送中断。SSH 粘贴含换行或控制字符时先确认。原生读写剪贴板仅供桌面交互，不作为 HTTP 工具开放。
+
+## 远程代码编辑
+
+点击编辑器右上角的最小化按钮回到 SSH。点击 SSH 底栏「插入片段」左侧的文件标签恢复编辑器，其他页面可在底部状态栏恢复，可同时收起多个文件。橙色圆点表示尚未保存。最小化仅在内存中保留草稿，不会写回主机。请在断开对应 SFTP 面板或退出程序前保存修改。
+
+从 SSH 右侧或 SFTP 面板双击文件。编辑器用 SFTP 读取 UTF-8 文本到内存，应用不主动创建本地文件副本。可编辑上限 1 MiB。保存时直接写入远端，已有文件先确认，再对照打开时的内容，若远端已变化则停止写入。此检查无法排除核对后到写入之间的并发修改，断线也可能造成部分写入。重要配置请先备份。
+
+- Ctrl+F 查找，Ctrl+H 替换，支持正则、全字匹配及大小写选项。Ctrl+G 跳转行，Ctrl+S 保存。
+- Shift+Alt+F 用 Prettier 离线格式化 YAML、JSON、JSONC、JavaScript、TypeScript、HTML、CSS、SCSS、Markdown。可用 Ctrl+Z 撤销，格式化本身不会写入远端。
+- 右下角切换语言。CodeMirror 6 支持行号、折叠、语法高亮和自动换行，Shell、Python、Java、SQL、XML 等模式仅提供编辑和高亮。
+- 保留 UTF-8 BOM。换行按原文件选择 CRLF 或 LF，混合换行统一为 CRLF。未保存时关闭编辑器会询问是否放弃。
+
+## Agent-First Tool API
+
+在「Agent 工具」查看 28 项工具、参数与完整提示词，点击「复制提示词」交给可在同一 Windows 用户下运行 PowerShell 的可信 AI。仅能聊天、无本机执行权限的 AI 无法直接访问本机回环接口。
+
+应用启动时监听随机回环端口。%LOCALAPPDATA%\OnlyTunnel\agent.json 包含当前 url 与随机 token，重启轮换，正常关闭窗口时移除。不要分享此文件。能读取它的进程具有全部工具权限，包括远程执行命令、读取终端输出和传输本地文件。提示词本身不包含 token。confirm 是调用参数，不能代替人工权限隔离。请只向可信程序授予本机访问权限。
+
+```powershell
+$s = Get-Content -Raw "$env:LOCALAPPDATA\OnlyTunnel\agent.json" | ConvertFrom-Json
+$h = @{Authorization="Bearer $($s.token)"}
+Invoke-RestMethod "$($s.url)/v1/tools" -Headers $h
+function Invoke-OnlyTunnel($name,$arguments=@{}) {
+  $body = @{name=$name;arguments=$arguments} | ConvertTo-Json -Depth 12 -Compress
+  Invoke-RestMethod "$($s.url)/v1/call" -Headers $h -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
+}
+$state = Invoke-OnlyTunnel app.state
+$state.result.hosts | Select-Object id,label
+```
+
+GET /v1/tools 返回工具名到中文说明及参数的映射。POST /v1/call 接受 name 和 arguments，请求体上限 8 MiB。检查响应 ok，再读取 result 或 error。拒绝跨源浏览器请求。工具名及页面状态均与桌面共享。命令行参数 --headless 可只启动 API。
+
+- host.probe 仅读取指纹，host.save 需要已核实的 fingerprint。主机 ID 传给 terminal.open、sftp.open、forward.open 的 host。app.state 返回的主机不含 secret，但片段、会话输出和路径可能敏感。
+- terminal.write 发送原始文本，执行命令请附回车。terminal.read 从 cursor 增量读取，按返回的 cursor 继续。保留约 2 MiB 输出，truncated 提示早期数据已丢失，base64 保留原始字节。
+- sftp.open 返回独立面板 id。建议始终使用绝对路径。sftp.copy 的 id 与 target 分别为源和目标面板 ID，path 与 dest 均为完整文件名。每个面板同一时间执行一个文件操作。
+- group.create 接收 label，group.rename 接收 label 和 newLabel，group.delete 接收 label 与 confirm=true。app.state 的 groups 包含空分组。
+- app.view 传入 page=terminal、终端 id 和同主机 SFTP 面板 pane 可展开右侧目录。pane 为 null 时收起。
+- app.view 可切换 hosts、terminal、sftp、snippets、forward、agent。终端可指定 id。终端和 SFTP 可在后台独立运行。
+
+保管库 %LOCALAPPDATA%\OnlyTunnel\vault.dat 使用当前用户 Windows DPAPI 加密。私钥仍位于原路径，不会复制进保管库。数据只在本机保存。
+
+## 构建与测试
+
+需要 Rust MSVC、Visual Studio C++ 工具链、Perl、NASM、Node。协议测试需要安装 Paramiko 的 Python，桌面测试需要 Edge 与 PowerShell 7。
+
+```powershell
+npm ci
+node bundle.mjs
+cargo build --release --locked
+node tests/ui.mjs
+python -X utf8 tests/integration.py --desktop
+python -X utf8 package-release.py
+```
+
+协议测试使用临时配置目录和两个本机 Paramiko 端点，使用生成的 RSA 密钥和随机密码。测试服务器只回显 PTY 及转发通道数据，不执行实际 Shell 命令。桌面测试在独立 WebView2 配置中启动临时调试端口，拦截剪贴板写入以免修改系统剪贴板。
+
+## 范围
+
+当前支持单文件传输和不超过 1 MiB 的 UTF-8 文本预览。不含目录递归传输、断点续传、云同步、团队共享、串口、跳板链、远程或动态端口转发。未签名，未做生产环境验收。

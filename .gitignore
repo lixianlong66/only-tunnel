@@ -1,0 +1,9 @@
+/target/
+/dist/
+/node_modules/
+/app-evidence.json
+.env
+*.log
+/ui/index.html
+__pycache__/
+/ui/editor.bundle.js
