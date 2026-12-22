@@ -141,7 +141,7 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
   reset()
   const {scrollTop,scrollLeft}=view.scrollDOM
   const title=filename()||'新文件'
-  const restore=button(minimized,FileCode,'恢复编辑器 · '+host+' · '+title,()=>{
+  const restore=button(minimized(),FileCode,'恢复编辑器 · '+host+' · '+title,()=>{
    restore.remove()
    d.showModal()
    view.focus();view.requestMeasure()

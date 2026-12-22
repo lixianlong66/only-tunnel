@@ -77,6 +77,12 @@ function terminalClipboard(node,term){
  })
 }
 const minimized=el('div','minimized')
+const sessionDrafts=new Map()
+function draftBar(sessionId){
+ if(!sessionId||!state.terms.some(t=>t.id===sessionId))return minimized
+ if(!sessionDrafts.has(sessionId))sessionDrafts.set(sessionId,el('div','minimized'))
+ return sessionDrafts.get(sessionId)
+}
 const dock=el('div','dock','',document.body)
 const windowAction=action=>window.ipc.postMessage(JSON.stringify({window:action}))
 dock.onmousedown=e=>{
@@ -124,6 +130,11 @@ async function sync(force=false){
  last=key;state=s
  if(page!==s.view.page){query='';group=''}
  page=s.view.page
+ // Keep drafts recoverable outside SSH if the owning session is closed.
+ for(const [id,bar] of sessionDrafts)if(!s.terms.some(t=>t.id===id)){
+  minimized.append(...bar.children)
+  sessionDrafts.delete(id)
+ }
  for(const [id,t] of terms)if(!s.terms.some(v=>v.id===id)){t.term.dispose();t.ob.disconnect();terms.delete(id)}
  for(const id of panels.keys())if(!s.panes.some(p=>p.id===id))panels.delete(id)
  document.body.classList.toggle('shell',page==='terminal'&&!!s.terms.length)
@@ -166,8 +177,8 @@ async function sync(force=false){
  if(['terminal','sftp'].includes(page))btn(actions,Plus,page==='sftp'?'连接主机':'新建终端',()=>chooser(page),'primary')
  if(page==='forward')btn(actions,Plus,'新建转发',newForward,'primary')
  if(page==='agent')btn(actions,Copy,'复制提示词',()=>copy(promptText()),'primary')
- status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.4</span>'
- status.lastElementChild.before(minimized)
+ status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.5</span>'
+ if(page!=='terminal'||!s.terms.length)status.lastElementChild.before(minimized)
  render()
 }
 function render(){
@@ -353,7 +364,7 @@ function terminal(){
  const t=terms.get(id);body.append(t.node)
  requestAnimationFrame(()=>{if(t.node.isConnected){t.fit.fit();t.term.focus()}})
  const actions=el('div','bar','<span class="grow">'+esc(current.end||'SSH　·　xterm-256color')+'</span>',left)
- actions.append(minimized)
+ actions.append(draftBar(id))
  if(current.end)btn(actions,RefreshCw,'重新连接',()=>connect('terminal',{id:current.host,label:current.label}))
  else btn(actions,CodeXml,'插入片段',()=>select('命令片段',state.snippets,v=>insert(id,v.command)))
  const panel=state.panes.find(p=>p.id===current.pane&&p.host===current.host)
@@ -361,7 +372,7 @@ function terminal(){
   await call('app.view',{page:'terminal',id,pane})
   await sync(true)
  }
- if(panel)files(split,[panel],()=>attach(null))
+ if(panel)files(split,[panel],()=>attach(null),id)
  btn(actions,FolderOpen,panel?'收起 SFTP':'打开 SFTP',async()=>{
   if(panel)return attach(null)
   let selected=state.panes.find(p=>p.host===current.host)
@@ -396,7 +407,7 @@ function loadEditor(){
  })
  return editorReady
 }
-function files(parent=content,entries=state.panes,hide=null){
+function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  if(!entries.length)return empty('多主机文件管理','添加多个 SFTP 面板，并排浏览目录，在主机之间复制文件。','连接主机',()=>chooser('sftp'))
  const area=el('div',hide?'panes embedded':'panes','',parent)
  for(const meta of entries){
@@ -435,13 +446,13 @@ function files(parent=content,entries=state.panes,hide=null){
  let active
  async function edit(file){
  const key=JSON.stringify([id,file?.path??path,!!file])
- const existing=[...minimized.children].find(b=>b.dataset.key===key)
+ const existing=[...draftBar(sessionId).children].find(b=>b.dataset.key===key)
  if(existing){existing.click();return}
  const text=file?(await call('sftp.read',{id,path:file.path})).text:''
  if(text.includes('\0'))throw Error('文件包含二进制数据，请使用下载')
  const open=await loadEditor()
  if(document.querySelector('dialog.remoteEditor[open]'))return
- open({file,text,folder:path,host:meta.label,clipboard,copyOnSelect,minimized,key,
+ open({file,text,folder:path,host:meta.label,clipboard,copyOnSelect,minimized:()=>draftBar(sessionId),key,
   focusSSH:()=>{for(const t of terms.values())if(t.node.isConnected)t.term.focus()},
   write:async(name,data,expected)=>{
   await call('sftp.write',{id,path:file?.path||join(name),text:data,overwrite:expected!==undefined,expected})
