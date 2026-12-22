@@ -1,6 +1,7 @@
+import {appearanceController} from './appearance.js'
 import {Terminal} from '@xterm/xterm'
 import {FitAddon} from '@xterm/addon-fit'
-import {createElement,Server,TerminalSquare,FolderOpen,CodeXml,Bot,Plus,Search,ArrowRight,ArrowUp,Folder,File,FolderPlus,Upload,Download,Copy,RefreshCw,Trash2,Pencil,X,KeyRound,ShieldCheck,Network,Minus,Square,Layers,ChevronRight,Plug,LayoutGrid,Command,FilePlus,Save,Play,Link} from 'lucide'
+import {createElement,Archive,Server,TerminalSquare,FolderOpen,CodeXml,Bot,Plus,Search,ArrowRight,ArrowUp,Folder,File,FolderPlus,Upload,Download,Copy,RefreshCw,Trash2,Pencil,X,KeyRound,ShieldCheck,Network,Minus,Square,Layers,ChevronRight,Plug,LayoutGrid,Command,FilePlus,Save,Play,Link} from 'lucide'
 const $=(q,p=document)=>p.querySelector(q)
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const icon=(i,size=17)=>createElement(i,{width:size,height:size,'stroke-width':1.75}).outerHTML
@@ -115,11 +116,15 @@ function toast(msg,error=false){notice.textContent=msg;notice.className='toast s
 const pages={hosts:[Server,'主机'],terminal:[TerminalSquare,'终端'],sftp:[FolderOpen,'SFTP'],forward:[Network,'端口转发'],snippets:[CodeXml,'命令片段'],agent:[Bot,'Agent 工具']}
 let state,info,group='',query='',last='',page,search
 const terms=new Map(),panels=new Map()
+const appearance=appearanceController(terms,call,toast)
 async function view(page,id){group='';query='';await call('app.view',{page,id});await sync(true)}
 let revision=0
 async function sync(force=false){
+ const visualTicket=appearance.ticket()
  const ticket=++revision,s=await call('app.state')
  if(ticket!==revision)return
+ appearance.receive(s.appearance,visualTicket)
+ delete s.appearance
  // Preserve tab and pane order when the backend hash map grows.
  for(const k of ['terms','panes']){
  const ids=state?.[k]?.map(v=>v.id)||[]
@@ -150,8 +155,9 @@ async function sync(force=false){
  }
  btn(dock,Plus,'',()=>chooser('terminal'),'bare','新建终端')
  const controls=el('div','controls','',dock)
+ appearance.control(controls,page==='terminal'&&active)
  for(const [action,image,label] of [['minimize',Minus,'最小化'],['maximize',Square,'最大化 / 还原'],['close',X,'关闭窗口']]){
- btn(controls,image,'',()=>windowAction(action),action,label)
+ btn(controls,image,'',async()=>{if(action==='close')await appearance.ready();windowAction(action)},action,label)
  }
  nav.replaceChildren();groups.replaceChildren();foot.replaceChildren()
  for(const [key,[i,title]] of Object.entries(pages)){
@@ -177,7 +183,7 @@ async function sync(force=false){
  if(['terminal','sftp'].includes(page))btn(actions,Plus,page==='sftp'?'连接主机':'新建终端',()=>chooser(page),'primary')
  if(page==='forward')btn(actions,Plus,'新建转发',newForward,'primary')
  if(page==='agent')btn(actions,Copy,'复制提示词',()=>copy(promptText()),'primary')
- status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.5</span>'
+ status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.7</span>'
  if(page!=='terminal'||!s.terms.length)status.lastElementChild.before(minimized)
  render()
 }
@@ -352,7 +358,7 @@ function terminal(){
  const body=el('div','termBody','',left)
  if(!terms.has(id)){
  const node=el('div','xtermBox','',body)
- const term=new Terminal({fontFamily:'Cascadia Mono, Consolas, monospace',fontSize:18,lineHeight:1.28,cursorBlink:true,cursorStyle:'block',theme:{background:'#141729',foreground:'#21b568',green:'#21b568',brightGreen:'#21b568',red:'#c62f3e',magenta:'#d2549a',brightMagenta:'#d2549a',cursor:'#21b568',cursorAccent:'#141729',selectionBackground:'#294455'},scrollback:10000})
+ const term=new Terminal({...appearance.options(),scrollback:10000})
  const fit=new FitAddon();term.loadAddon(fit);term.open(node);terminalClipboard(node,term)
  let chain=Promise.resolve()
  const send=text=>chain=chain.then(()=>call('terminal.write',{id,text})).catch(e=>toast(e.message,true))
@@ -373,7 +379,12 @@ function terminal(){
   await sync(true)
  }
  if(panel)files(split,[panel],()=>attach(null),id)
+ appearance.mount(split)
  btn(actions,FolderOpen,panel?'收起 SFTP':'打开 SFTP',async()=>{
+  if(split.querySelector('.appearanceDrawer:not([hidden])')){
+   appearance.hide()
+   if(panel)return
+  }
   if(panel)return attach(null)
   let selected=state.panes.find(p=>p.host===current.host)
   if(!selected){
@@ -406,6 +417,69 @@ function loadEditor(){
   window.ipc.postMessage(JSON.stringify({name:'editor.load'}))
  })
  return editorReady
+}
+const archivePattern=/\.(zip|jar|war|ear|tar\.gz|tgz|tar|gz)$/i
+async function archiveBrowser(id,file,host,edit){
+ const d=dialog(file.name)
+ d.classList.add('archiveWindow')
+ const toolbar=el('div','row archTools','',d)
+ let prefix='',offset=0,busy=false,listing
+ const up=btn(toolbar,ArrowUp,'',()=>{prefix=prefix.replace(/[^/]+\/$/,'');filter.value='';renderList()},'bare','返回上级目录')
+ const where=el('code','grow','',toolbar)
+ const filter=el('input','','',toolbar)
+ filter.placeholder='搜索整个包内的文件'
+ const entries=el('div','archEntries','',d)
+ const footer=el('div','row archFoot','',d)
+ const message=el('span','grow','正在读取 '+esc(host)+' 上的归档…',footer)
+ const prev=btn(footer,null,'上一页',()=>{offset-=150;renderList(false)})
+ const next=btn(footer,null,'下一页',()=>{offset+=150;renderList(false)})
+ up.disabled=filter.disabled=prev.disabled=next.disabled=true
+ filter.oninput=()=>renderList()
+ function renderList(reset=true){
+  if(reset)offset=0
+  const q=filter.value.toLowerCase().trim()
+  const dirs=new Set(),files=[]
+  for(const item of listing.entries){
+   const full=item.name.replace(/^(\.\/)+/,'')
+   if(!full)continue
+   if(q){
+    if(!item.dir&&full.toLowerCase().includes(q))files.push({...item,label:full})
+   }else if(full.startsWith(prefix)){
+    const part=full.slice(prefix.length)
+    if(!part)continue
+    if(part.includes('/')||item.dir)dirs.add(part.split('/')[0])
+    else files.push({...item,label:part})
+   }
+  }
+  const rows=[...[...dirs].sort().map(label=>({label,dir:true})),...files.sort((a,b)=>a.label.localeCompare(b.label))]
+  where.textContent=q?'全部搜索结果':'/'+prefix
+  where.title=where.textContent
+  up.disabled=!prefix&&!q
+  prev.disabled=offset===0
+  next.disabled=offset+150>=rows.length
+  message.textContent=(listing.readonly||'编辑后另存为新包，保留原包')+'　·　'+(rows.length>150?(offset+1)+'–'+Math.min(offset+150,rows.length)+' / ':'')+rows.length+' 项'
+  entries.replaceChildren()
+  if(!rows.length)el('p','blank',q?'没有匹配的文件':'空目录',entries)
+  for(const item of rows.slice(offset,offset+150)){
+   const b=el('button','archRow',icon(item.dir?Folder:item.regular?File:Link)+'<span class="grow">'+esc(item.label)+'</span><span>'+esc(item.dir?'目录':item.regular?size(item.size):'特殊条目')+'</span>',entries)
+   b.title=item.name||item.label
+   b.onclick=async()=>{
+    if(busy)return
+    if(item.dir){prefix+=item.label+'/';renderList();return}
+    if(!item.regular){message.textContent='链接、加密或特殊条目不支持打开';return}
+    busy=true;message.textContent='正在读取 '+item.name+' …'
+    try{
+     await edit(file,{entry:item.name,revision:listing.revision,dialog:d})
+    }catch(e){message.textContent=e.message;message.title=e.message}
+    finally{busy=false}
+   }
+  }
+  entries.scrollTop=0
+ }
+ try{
+  listing=await call('archive.list',{id,path:file.path})
+  if(d.open){filter.disabled=false;renderList();filter.focus()}
+ }catch(e){if(d.open){message.textContent='读取失败';el('p','err',esc(e.message),entries)}}
 }
 function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  if(!entries.length)return empty('多主机文件管理','添加多个 SFTP 面板，并排浏览目录，在主机之间复制文件。','连接主机',()=>chooser('sftp'))
@@ -444,26 +518,38 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  const rows=el('div','rows','',target)
  const bottom=el('div','bottom',files.length+' 个项目',target)
  let active
- async function edit(file){
- const key=JSON.stringify([id,file?.path??path,!!file])
+ async function edit(file,member){
+ if(file&&!member&&archivePattern.test(file.name))return archiveBrowser(id,file,meta.label,edit)
+ const key=JSON.stringify([id,file?.path??path,!!file,member?.entry])
  const existing=[...draftBar(sessionId).children].find(b=>b.dataset.key===key)
- if(existing){existing.click();return}
- const text=file?(await call('sftp.read',{id,path:file.path})).text:''
+ if(existing){member?.dialog.close();existing.click();return}
+ if(file&&!member&&file.size>32*1024*1024)throw Error('文件超过 32 MiB，请下载查看')
+ if(file&&!member&&file.size>1024*1024)toast('正在读取 '+size(file.size)+' …')
+ const data=member?await call('archive.read',{id,path:file.path,entry:member.entry,revision:member.revision}):file?await call('sftp.read',{id,path:file.path}):{text:''}
+ const text=data.text??data.hex
+ let revision=data.revision
  if(text.includes('\0'))throw Error('文件包含二进制数据，请使用下载')
  const open=await loadEditor()
- if(document.querySelector('dialog.remoteEditor[open]'))return
- open({file,text,folder:path,host:meta.label,clipboard,copyOnSelect,minimized:()=>draftBar(sessionId),key,
+ if(document.querySelector('dialog.remoteEditor[open]')||(member&&!member.dialog.open))return
+ member?.dialog.close()
+ const source=member?{name:member.entry.split('/').pop(),path:file.path+'!/'+member.entry}:file
+ const location=member?source.path.slice(0,source.path.lastIndexOf('/')):path
+ open({file:source,text,folder:location,host:meta.label,clipboard,copyOnSelect,minimized:()=>draftBar(sessionId),key,
+  readonly:data.readonly||'',archiveName:member?file.name:null,
   focusSSH:()=>{for(const t of terms.values())if(t.node.isConnected)t.term.focus()},
-  write:async(name,data,expected)=>{
-  await call('sftp.write',{id,path:file?.path||join(name),text:data,overwrite:expected!==undefined,expected})
+  write:async(name,data,expected,output)=>{
+  const result=member?await call('archive.save',{id,path:file.path,entry:member.entry,text:data,revision,dest:join(output)}):
+   await call('sftp.write',{id,path:file?.path||join(name),text:data,overwrite:expected!==undefined,revision,returnRevision:true})
+  if(!member)revision=result.revision
   panels.delete(id)
   sync().catch(e=>toast(e.message,true))
+  if(member)return '已另存为 '+result.path
  }})
  }
  if(!files.length)el('p','blank','空目录',rows)
  for(const f of files){
  const row=el('div','file','',rows)
- const name=el('button','bare grow',icon(f.dir?Folder:f.link?Link:File)+esc(f.name),row);name.title=f.name
+ const name=el('button','bare grow',icon(f.dir?Folder:f.link?Link:archivePattern.test(f.name)?Archive:File)+esc(f.name),row);name.title=f.name
  el('span','muted',f.dir?'—':size(f.size),row)
  row.onclick=()=>{
  active?.classList.remove('chosen');active=row;row.classList.add('chosen')
@@ -495,6 +581,7 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
 function size(n){if(!n)return '0 B';let i=Math.min(4,Math.floor(Math.log(n)/Math.log(1024)));return (n/1024**i).toFixed(i?1:0)+' '+['B','KB','MB','GB','TB'][i]}
 document.addEventListener('keydown',e=>{if(!document.querySelector('dialog[open]')&&e.ctrlKey&&e.key==='k'){e.preventDefault();if(search?.isConnected)search.focus()}})
 async function start(){
+ await Promise.all([400,700].map(weight=>document.fonts.load(weight+' 18px "Source Code Pro"').catch(()=>{})))
  info=await call('info');await sync()
  setInterval(()=>sync().catch(e=>toast(e.message,true)),900)
  setInterval(pollTerminal,70)

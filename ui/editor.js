@@ -66,7 +66,7 @@ function button(parent,icon,title,run,label=''){
  b.onclick=run
  return b
 }
-function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,focusSSH}){
+function open({file,text,readonly='',archiveName,folder,host,write,clipboard,copyOnSelect,minimized,key,focusSSH}){
  const d=node('dialog',document.body,'remoteEditor')
  d.setAttribute('aria-label','远程文件')
  const top=node('div',d,'editorBar')
@@ -76,6 +76,8 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  const name=node(file?'strong':'input',top,'editorName',file?.name)
  if(!file){name.placeholder='新文件名，例如 config.yaml';name.autocomplete='off'}
  const dot=node('span',top,'unsaved','●')
+ const large=text.length>4*1024*1024
+ if(readonly)node('span',top,'readonlyNote','只读').title=readonly
  const area=node('div',d,'codeArea')
  const bottom=node('div',d,'editorStatus')
  const msg=node('span',bottom,'grow')
@@ -97,7 +99,7 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
   const {head}=view.state.selection.main,line=view.state.doc.lineAt(head)
   position.textContent='行 '+line.number+'，列 '+(head-line.from+1)+'　共 '+view.state.doc.lines+' 行'
   dot.hidden=!dirty()
-  saveButton.disabled=busy||(original!==undefined&&!dirty())
+  saveButton.disabled=!!readonly||busy||(original!==undefined&&!dirty())
  }
  function find(replace){
   openSearchPanel(view)
@@ -106,7 +108,7 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  }
  async function beautify(){
   const parser=modes[type.selectedIndex][3]
-  if(!parser||busy)return
+  if(!parser||busy||readonly)return
   const doc=view.state.doc
   busy=true;status()
   try{
@@ -120,6 +122,8 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  }
  const confirmLine=node('div',d,'editorConfirm')
  const question=node('span',confirmLine,'grow')
+ const output=node('input',confirmLine)
+ output.setAttribute('aria-label','同目录新包文件名')
  const cancel=node('button',confirmLine,'','取消')
  const accept=node('button',confirmLine)
  function reset(){action='';confirmLine.hidden=true}
@@ -128,8 +132,13 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  function ask(kind){
   action=kind;confirmLine.hidden=false
   question.textContent=kind==='close'?'放弃未保存的修改？':'确认写回 '+host+' 上的 '+(file?.path||filename())+'？'
+  output.hidden=!archiveName||kind==='close'
+  if(!output.hidden){
+   question.textContent='保留原包，另存到同一目录'
+   output.value=archiveName.replace(/(\.tar\.gz|\.[^.]+)$/i,(_,ext)=>'.edited-'+Date.now()+ext)
+  }
   question.title=question.textContent
-  accept.textContent=kind==='close'?'放弃修改':'确认写入'
+  accept.textContent=kind==='close'?'放弃修改':archiveName?'另存新包':'确认写入'
   accept.focus()
  }
  function destroy(){
@@ -169,16 +178,19 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  }
  accept.onclick=()=>{if(action==='close')destroy();else commit()}
  async function commit(){
-  if(busy)return
+  if(busy||readonly)return
+  if(archiveName&&(!output.value.trim()||output.value.trim()===archiveName||/[/\\\0]/.test(output.value))){
+   report('请输入同目录下的新包文件名',true);output.focus();return
+  }
   reset()
   const doc=view.state.doc,data=bom+doc.toString().replaceAll('\n',eol)
-  if(new TextEncoder().encode(data).length>1048576){report('超过 1 MiB，请使用文件上传',true);return}
+  if(new TextEncoder().encode(data).length>32*1024*1024){report('超过 32 MiB，请使用文件上传',true);return}
   busy=true;status();report('正在写入远端…')
   if(!file)name.readOnly=true
   try{
-   await write(filename(),data,original)
+   const result=await write(filename(),data,original,output.value.trim())
    saved=doc;original=data
-   report(dirty()?'已保存上一版本，仍有新修改':'已保存到远端')
+   report(dirty()?'已保存上一版本，仍有新修改':result||'已保存到远端')
   }catch(e){report(e.message,true);if(!file&&original===undefined)name.readOnly=false}
   finally{busy=false;status();view.focus()}
  }
@@ -191,13 +203,14 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
   view.dispatch({effects:wrap.reconfigure(enabled?EditorView.lineWrapping:[])})
  })
  const pretty=button(top,Braces,'格式化 Shift+Alt+F',beautify,'格式化')
- const saveButton=button(top,Save,'保存 Ctrl+S',save,'保存')
+ const saveButton=button(top,Save,'保存 Ctrl+S',save,archiveName?'另存新包':'保存')
  saveButton.className='writeRemote'
  button(top,Minus,'最小化编辑器',minimize)
  button(top,Maximize,'切换全屏',()=>d.classList.toggle('expanded'))
  button(top,X,'关闭编辑器',close)
  d.showModal()
  const view=new EditorView({parent:area,doc:text.slice(bom.length),extensions:[
+  EditorState.readOnly.of(!!readonly),EditorView.editable.of(!readonly),
   EditorState.phrases.of(phrases),search({top:true}),basicSetup,oneDark,
   lang.of([]),wrap.of([]),Prec.high(keymap.of([indentWithTab])),
   EditorView.updateListener.of(u=>{
@@ -213,7 +226,7 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  },true)
  view.contentDOM.addEventListener('contextmenu',async e=>{
   e.preventDefault();e.stopPropagation()
-  if(!e.isTrusted)return
+  if(!e.isTrusted||readonly)return
   try{
    const pos=view.posAtCoords({x:e.clientX,y:e.clientY})
    if(view.state.selection.main.empty&&pos!=null)view.dispatch({selection:{anchor:pos}})
@@ -226,17 +239,20 @@ function open({file,text,folder,host,write,clipboard,copyOnSelect,minimized,key,
  },true)
  function language(){
   const [, ,extension,parser]=modes[type.selectedIndex]
-  pretty.disabled=!parser
+  pretty.disabled=!!readonly||!parser
   pretty.title=parser?'格式化 Shift+Alt+F':'当前语言仅提供编辑和查找替换'
   view.dispatch({effects:lang.reconfigure(extension())})
  }
  function detect(){
   const idx=modes.findIndex(([,re])=>re.test(filename().toLowerCase()))
-  type.selectedIndex=Math.max(0,idx);language()
+  type.selectedIndex=large||readonly.startsWith('二进制')?0:Math.max(0,idx);language()
  }
  type.onchange=()=>{language();view.focus()}
  name.oninput=()=>{clearTimeout(timer);timer=setTimeout(detect,160)}
  detect();status()
+ if(readonly)report(readonly)
+ else if(large)report('大文件默认使用纯文本，可在右侧切换语言')
+ else if(archiveName)report('编辑后另存新包，原归档保持不变')
  d.oncancel=e=>{e.preventDefault();if(action)cancel.click();else if(!closeSearchPanel(view))close()}
  d.addEventListener('keydown',e=>{
   const key=e.key.toLowerCase()

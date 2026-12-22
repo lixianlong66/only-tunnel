@@ -1,0 +1,139 @@
+{
+  "defaults": {
+    "fontFamily": "Cascadia Mono",
+    "fontSize": 18,
+    "lineHeight": 1.28,
+    "cursorStyle": "block",
+    "cursorBlink": true,
+    "theme": "Tunnel Dark"
+  },
+  "fonts": [
+    "Source Code Pro",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Courier New",
+    "Lucida Console",
+    "JetBrains Mono",
+    "Fira Code",
+    "DejaVu Sans Mono",
+    "IBM Plex Mono",
+    "Monaco",
+    "Menlo",
+    "Ubuntu Mono",
+    "Sarasa Mono SC",
+    "Maple Mono"
+  ],
+  "themes": {
+    "Tunnel Dark": [
+      "#141729",
+      "#21b568",
+      "#294455",
+      "#c62f3e",
+      "#21b568",
+      "#e5c07b",
+      "#61afef",
+      "#d2549a",
+      "#56b6c2"
+    ],
+    "Tunnel Light": [
+      "#f3f6f8",
+      "#31384a",
+      "#c6daeb",
+      "#bb2546",
+      "#00734a",
+      "#9b6100",
+      "#1759b0",
+      "#893995",
+      "#007987"
+    ],
+    "Flexoki Dark": [
+      "#100f0f",
+      "#cecdc3",
+      "#343331",
+      "#d14d41",
+      "#879a39",
+      "#d0a215",
+      "#4385be",
+      "#ce5d97",
+      "#3aa99f"
+    ],
+    "Flexoki Light": [
+      "#fffcf0",
+      "#100f0f",
+      "#e6e4d9",
+      "#af3029",
+      "#66800b",
+      "#ad8301",
+      "#205ea6",
+      "#a02f6f",
+      "#24837b"
+    ],
+    "Kanagawa Wave": [
+      "#1f1f28",
+      "#dcd7ba",
+      "#363646",
+      "#c34043",
+      "#98bb6c",
+      "#c0a36e",
+      "#7e9cd8",
+      "#957fb8",
+      "#7fb4ca"
+    ],
+    "Kanagawa Dragon": [
+      "#181616",
+      "#c5c9c5",
+      "#393836",
+      "#c4746e",
+      "#8a9a7b",
+      "#c4b28a",
+      "#8ba4b0",
+      "#a292a3",
+      "#8ea4a2"
+    ],
+    "Kanagawa Lotus": [
+      "#f2ecbc",
+      "#545464",
+      "#d5cea3",
+      "#c84053",
+      "#6f894e",
+      "#8c6a32",
+      "#4d699b",
+      "#624c83",
+      "#427b7b"
+    ],
+    "Hacker Blue": [
+      "#000916",
+      "#0cbaff",
+      "#123c59",
+      "#ff6678",
+      "#03ccac",
+      "#edcb70",
+      "#139cff",
+      "#928aff",
+      "#58ebff"
+    ],
+    "Hacker Green": [
+      "#031003",
+      "#3ed610",
+      "#18421d",
+      "#ff6262",
+      "#45e31e",
+      "#e4d660",
+      "#4db9f2",
+      "#e182db",
+      "#55d4ca"
+    ],
+    "Hacker Red": [
+      "#170206",
+      "#ff5050",
+      "#53202b",
+      "#ff4545",
+      "#70c382",
+      "#e7ba75",
+      "#6dacf3",
+      "#e88bba",
+      "#50c3d0"
+    ]
+  }
+}

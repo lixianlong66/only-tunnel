@@ -103,13 +103,24 @@ pub fn open(app: &App, h: &Value, a: &Value) -> Result<Value> {
     app.panes.lock().unwrap().insert(id, p);
     Ok(v)
 }
-fn create(s: &Sftp, path: &Path) -> Result<ssh2::File> {
+pub(crate) fn create(s: &Sftp, path: &Path) -> Result<ssh2::File> {
     Ok(s.open_mode(
         path,
         OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
         0o600,
         OpenType::File,
     )?)
+}
+fn read_text(s: &Sftp, path: &Path) -> Result<Vec<u8>> {
+    let f = s.open(path)?;
+    ensure!(
+        s.stat(path)?.size.unwrap_or(0) <= TEXT_LIMIT as u64,
+        "超过 32 MiB，请下载查看"
+    );
+    let mut bytes = Vec::new();
+    f.take((TEXT_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= TEXT_LIMIT, "超过 32 MiB，请下载查看");
+    Ok(bytes)
 }
 pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
     let get = |k| -> Result<Arc<Pane>> {
@@ -137,6 +148,13 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
         return Ok(json!(true));
     }
     let path = Path::new(arg(a, "path")?);
+    if name.starts_with("archive.") {
+        let result = archive::handle(s, name, a, path)?;
+        if name == "archive.save" {
+            p.meta.lock().unwrap()["rev"] = json!(uid());
+        }
+        return Ok(result);
+    }
     let dest = || arg(a, "dest").map(Path::new);
     match name {
         "sftp.list" => return list(&p, path),
@@ -151,20 +169,22 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
             }
         }
         "sftp.read" => {
-            let mut bytes = vec![];
-            s.open(path)?.take(1048577).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() <= 1048576, "超过 1 MiB，请下载");
-            return Ok(json!({"text":String::from_utf8(bytes)?}));
+            let bytes = read_text(s, path)?;
+            let rev = revision(&bytes);
+            return Ok(json!({"text":String::from_utf8(bytes)?,"revision":rev}));
         }
         "sftp.write" => {
             let text = a["text"].as_str().context("缺少 text")?;
+            ensure!(text.len() <= TEXT_LIMIT, "超过 32 MiB，请使用文件上传");
             let mut f = if a["overwrite"] == true {
                 // Compare under the pane lock before truncating a file opened in the UI.
-                if let Some(expected) = a["expected"].as_str() {
-                    let mut current = Vec::new();
-                    s.open(path)?.take(1048577).read_to_end(&mut current)?;
+                if a.get("expected").is_some() || a.get("revision").is_some() {
+                    let current = read_text(s, path)?;
                     ensure!(
-                        current == expected.as_bytes(),
+                        a.get("expected")
+                            .is_none_or(|v| v.as_str().is_some_and(|s| current == s.as_bytes()))
+                            && a.get("revision")
+                                .is_none_or(|v| v.as_str() == Some(revision(&current).as_str())),
                         "远端文件已变化，未覆盖。请复制保留修改后重新打开文件。"
                     );
                 }
@@ -174,6 +194,12 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
             };
             f.write_all(text.as_bytes())?;
             f.close()?;
+            p.meta.lock().unwrap()["rev"] = json!(uid());
+            return Ok(if a["returnRevision"] == true {
+                json!({"revision":revision(text.as_bytes())})
+            } else {
+                json!(true)
+            });
         }
         "sftp.download" => {
             let mut input = s.open(path)?;

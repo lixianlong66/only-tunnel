@@ -1,5 +1,10 @@
 #![windows_subsystem = "windows"]
+mod archive;
 mod forward;
+const TEXT_LIMIT: usize = 32 * 1024 * 1024;
+fn revision(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
 mod remote;
 mod vault;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -51,6 +56,8 @@ fn tools() -> Value {
     "snippet.delete":"删除片段 · id, confirm=true",
     "forward.open":"本地端口转发 · host 主机 ID, local? 本机端口（默认自动分配）, address 目标地址, port 目标端口",
     "forward.close":"关闭转发 · id",
+    "appearance.get":"读取终端外观、默认值、字体和主题列表",
+    "appearance.set":"即时应用并保存 · fontFamily?, fontSize? 9–40, lineHeight? 1–2, cursorStyle? block|bar|underline, cursorBlink?, theme?, reset?=true 恢复默认",
     "terminal.open":"建立 SSH 终端 · host 主机 ID",
     "terminal.read":"增量读取 · id, cursor?=0，返回 text、base64 和下一 cursor",
     "terminal.write":"发送按键 · id, text，执行命令末尾加 \\r",
@@ -60,8 +67,11 @@ fn tools() -> Value {
     "sftp.list":"切换目录并列出文件 · id, path",
     "sftp.mkdir":"新建目录 · id, path",
     "sftp.rename":"重命名 · id, path, dest",
-    "sftp.read":"读取 UTF-8 文件 ≤ 1 MiB · id, path",
-    "sftp.write":"写入文本 · id, path, text, overwrite?=false, expected? 覆盖前核对原文",
+    "sftp.read":"读取 UTF-8 文件 ≤ 32 MiB，返回 text 和 revision · id, path",
+    "sftp.write":"写入文本 · id, path, text, overwrite?=false, expected? 原文, revision? 文件版本, returnRevision? 返回新版本",
+    "archive.list":"浏览 ZIP/JAR/WAR/TAR/TGZ/TAR.GZ/GZ · id 面板, path 远端包路径",
+    "archive.read":"读取包内文件 · id, path, entry 包内路径, revision? 包版本",
+    "archive.save":"将修改另存为新包 · id, path, entry, text, revision 原包版本, dest 同目录新包绝对路径",
     "sftp.upload":"上传 · id, path 本地文件, dest 远端文件",
     "sftp.download":"下载 · id, path 远端文件, dest 本地文件",
     "sftp.copy":"跨面板复制 · id, path, target 目标面板 ID, dest 目标文件",
@@ -102,6 +112,11 @@ impl App {
                 v["view"] = self.view.lock().unwrap().clone();
                 Ok(v)
             }
+            "appearance.get" => {
+                let mut schema = vault::appearance_schema().clone();
+                schema["current"] = self.vault.lock().unwrap()["appearance"].clone();
+                Ok(schema)
+            }
             "app.view" => {
                 let page = arg(a, "page")?;
                 ensure!(
@@ -128,8 +143,8 @@ impl App {
                 Ok(v)
             }
             "host.probe" => Ok(json!({"fingerprint":remote::handshake(a)?.1})),
-            "group.create" | "group.rename" | "group.delete" | "host.save" | "host.delete"
-            | "snippet.save" | "snippet.delete" => vault::change(self, n, a),
+            "appearance.set" | "group.create" | "group.rename" | "group.delete" | "host.save"
+            | "host.delete" | "snippet.save" | "snippet.delete" => vault::change(self, n, a),
             "forward.close" => {
                 self.forwards
                     .lock()
@@ -155,7 +170,7 @@ impl App {
                     remote::open(self, &h, a)
                 }
             }
-            _ if n.starts_with("sftp.") => remote::files(self, n, a),
+            _ if n.starts_with("sftp.") || n.starts_with("archive.") => remote::files(self, n, a),
             _ => remote::terminal(self, n, a),
         }
     }
@@ -217,9 +232,11 @@ fn serve(server: Arc<Server>, app: Arc<App>, token: String) {
                     (200, tools())
                 } else if r.url() == "/v1/call"
                     && r.method() == &tiny_http::Method::Post
-                    && r.body_length().is_some_and(|n| n <= 8388608)
+                    && r.body_length().is_some_and(|n| n <= 96 * 1024 * 1024)
                 {
-                    match serde_json::from_reader::<_, Value>(r.as_reader()) {
+                    match serde_json::from_reader::<_, Value>(std::io::BufReader::new(
+                        r.as_reader(),
+                    )) {
                         Ok(v) => (200, app.dispatch(&v, false)),
                         Err(_) => (400, json!({"ok":false,"error":"Invalid JSON"})),
                     }

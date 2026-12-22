@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.error import HTTPError
 import paramiko as p
+import gzip, io, tarfile, zipfile
 logging.getLogger('paramiko').setLevel(logging.CRITICAL)
 http=build_opener(ProxyHandler({}))
 password=secrets.token_hex()
@@ -78,15 +79,82 @@ def req(route='/v1/tools',body=None,auth=True,origin=False):
     headers={'Content-Type':'application/json'}
     if auth:headers['Authorization']='Bearer '+session['token']
     if origin:headers['Origin']='https://example.org'
-    with http.open(Request(session['url']+route,json.dumps(body).encode() if body else None,headers),timeout=25) as r:return json.load(r)
+    with http.open(Request(session['url']+route,json.dumps(body).encode() if body else None,headers),timeout=110) as r:return json.load(r)
 def call(name,fail=False,**args):
     r=req('/v1/call',dict(name=name,arguments=args))
     assert r['ok']!=fail,(name,r.get('error'))
     return r.get('result')
+def big_text():
+    line='0123456789abcdef'*31+'\n'
+    return (line*((32<<20)//len(line)+1))[:(32<<20)-len('edited:')]
+def archive_checks(a):
+    folder=root/'Shanghai'/'目录'
+    # Real binary archives; the test server exposes them over SFTP.
+    payload=b'port: 8080\n'
+    modified='port: 9090\n'
+    binary=bytes(range(256))*4
+    for ext in ['zip','jar','war','ear','tar','tar.gz','tgz','gz']:
+        file=folder/('config.'+ext)
+        target=folder/('copy.'+ext)
+        if ext in ('zip','jar','war','ear'):
+            with zipfile.ZipFile(file,'w',zipfile.ZIP_DEFLATED) as z:
+                z.writestr('config/app.yaml',payload)
+                z.writestr('pkg/Example.class',binary,zipfile.ZIP_STORED)
+        elif ext=='gz':file.write_bytes(gzip.compress(payload))
+        else:
+            with tarfile.open(file,'w' if ext=='tar' else 'w:gz') as t:
+                for name,data in [('config/app.yaml',payload),('pkg/Example.class',binary)]:
+                    info=tarfile.TarInfo(name);info.size=len(data);info.mode=0o640
+                    t.addfile(info,io.BytesIO(data))
+        src=file.read_bytes()
+        args=dict(id=a,path='/目录/'+file.name)
+        listing=call('archive.list',**args)
+        args.update(entry=listing['entries'][0]['name'],revision=listing['revision'])
+        assert call('archive.read',**args)['text']==payload.decode()
+        args.update(dest='/目录/'+target.name,text=modified)
+        call('archive.save',**{**args,'revision':'stale'},fail=True)
+        call('archive.save',**args)
+        call('archive.save',**args,fail=True)
+        assert src==file.read_bytes()
+        if ext in ('zip','jar','war','ear'):
+            with zipfile.ZipFile(target) as z:
+                assert z.testzip() is None and z.read('config/app.yaml')==modified.encode()
+                assert z.read('pkg/Example.class')==binary
+        elif ext=='gz':assert gzip.decompress(target.read_bytes())==modified.encode()
+        else:
+            with tarfile.open(target) as t:
+                assert t.extractfile('config/app.yaml').read()==modified.encode()
+                assert t.getmember('config/app.yaml').mode==0o640
+                assert t.extractfile('pkg/Example.class').read()==binary
+    with zipfile.ZipFile(folder/'signed.jar','w') as z:
+        z.writestr('META-INF/TEST.SF','signature marker')
+        z.writestr('config.txt','readable')
+    listing=call('archive.list',id=a,path='/目录/signed.jar')
+    assert listing['readonly']
+    call('archive.save',id=a,path='/目录/signed.jar',revision=listing['revision'],entry='config.txt',text='changed',dest='/目录/new.jar',fail=True)
+    assert not (folder/'new.jar').exists()
+    with zipfile.ZipFile(folder/'unsafe.zip','w') as z:z.writestr('../invalid','blocked')
+    call('archive.list',id=a,path='/目录/unsafe.zip',fail=True)
+    print('8 formats, source preservation, sibling bytes, stale version, existing dest and signed JAR OK')
+    large=big_text()
+    with (folder/'too-large.log').open('wb') as huge:huge.truncate((32<<20)+1)
+    call('sftp.read',id=a,path='/目录/too-large.log',fail=True)
+    call('sftp.write',id=a,path='/目录/large.log',text=large)
+    info=call('sftp.read',id=a,path='/目录/large.log')
+    assert info['text']==large
+    call('sftp.write',id=a,path='/目录/large.log',revision='stale',overwrite=True,text='oops',fail=True)
+    assert (folder/'large.log').read_bytes()==large.encode()
+    print('Near 32 MiB Agent API read/write and conflict check OK')
 def check():
     for auth,origin in [(False,False),(True,True)]:
         try:req(auth=auth,origin=origin);raise AssertionError('missing guard')
         except HTTPError as e:assert e.code==403
+    defaults=call('appearance.get')['defaults']
+    assert call('app.state')['appearance']==defaults
+    call('appearance.set',fontSize=41,fail=True)
+    call('appearance.set',theme='missing',fail=True)
+    assert call('appearance.set',fontSize=20)['fontSize']==20
+    assert call('appearance.set',reset=True)==defaults
     call('clipboard.read',fail=True)
     call('clipboard.write',fail=True)
     print(len(req()),'tools. Origin and missing token rejected')
@@ -127,6 +195,7 @@ def check():
     call('sftp.write',id=a,path='/目录/role.yaml',text='wrong',overwrite=True,expected='stale',fail=True)
     assert call('sftp.read',id=a,path='/目录/role.yaml')['text']==sample
     print('Unicode, copy, rename, overwrite guard, deletion, binary roundtrip OK')
+    archive_checks(a)
     t=call('terminal.open',host=hosts[0])['id']
     call('terminal.resize',id=t,cols=80,rows=21)
     call('terminal.write',id=t,text='test\r')
@@ -157,6 +226,14 @@ def check():
         subprocess.run(['node','tests/ui.mjs',f'http://127.0.0.1:{debug}'],check=True)
     if desktop:
         a=call('app.state')['terms'][0]['pane']
+        folder=root/'Shanghai'/'目录'
+        with zipfile.ZipFile(folder/'changed.jar') as changed,zipfile.ZipFile(folder/'config.jar') as orig:
+            assert changed.read('config/app.yaml')==b'port: 1234'
+            assert orig.read('config/app.yaml')==b'port: 8080\n'
+            assert orig.read('pkg/Example.class')==changed.read('pkg/Example.class')
+        assert (folder/'large.log').read_bytes()==b'edited:'+big_text().encode()
+        assert (folder/'large.log').stat().st_size==32<<20
+        print('JAR and large file desktop readback OK')
         saved=call('sftp.read',id=a,path='/目录/role.yaml')['text']
         assert saved.startswith('\ufeffapiVersion') and '\r\n  name: new-role' in saved and saved.count('\n')==saved.count('\r\n')
         created=call('sftp.read',id=a,path='/目录/verify.json')['text']
@@ -198,7 +275,10 @@ with tempfile.TemporaryDirectory(dir='target',ignore_cleanup_errors=True) as tem
         proc.terminate();proc.wait()
         launch(False)
         assert len(call('app.state')['hosts'])==1
-        if desktop:assert '独立分组' in call('app.state')['groups']
+        if desktop:
+            assert '独立分组' in call('app.state')['groups']
+            assert call('appearance.get')['current']==dict(fontFamily='Source Code Pro',fontSize=19,lineHeight=1.33,theme='Hacker Blue',cursorStyle='bar',cursorBlink=False)
+            print('Appearance settings restored after restart')
         print('DPAPI reload OK')
     finally:
         proc.terminate();proc.wait()

@@ -16,4 +16,8 @@ fs.writeFileSync('ui/logo.png',pngs.at(-1))
 // Keep the first WebView2 HTML document small. Rust injects the offline editor on first use.
 buildSync({entryPoints:['ui/editor.js'],bundle:true,minify:true,outfile:'ui/editor.bundle.js',target:'es2022'})
 const js=buildSync({entryPoints:['ui/app.js'],bundle:true,minify:true,write:false}).outputFiles[0].text
-fs.writeFileSync('ui/index.html',`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:"><title>Only Tunnel</title><style>${read('node_modules/@xterm/xterm/css/xterm.css')}${read('ui/style.css')}</style><body><template id="mark">${logo}</template><script>${js.replaceAll(/<\/script/gi,'<\\/script')}</script></body></html>`)
+const fonts=[400,700].map(weight=>{
+ const bytes=fs.readFileSync('node_modules/@fontsource/source-code-pro/files/source-code-pro-latin-'+weight+'-normal.woff2')
+ return '@font-face{font-family:"Source Code Pro";font-weight:'+weight+';src:url(data:font/woff2;base64,'+bytes.toString('base64')+') format("woff2")}'
+}).join('')
+fs.writeFileSync('ui/index.html',`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:"><title>Only Tunnel</title><style>${fonts}${read('node_modules/@xterm/xterm/css/xterm.css')}${read('ui/style.css')}</style><body><template id="mark">${logo}</template><script>${js.replaceAll(/<\/script/gi,'<\\/script')}</script></body></html>`)

@@ -35,12 +35,53 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         Ok(bytes)
     }
 }
+pub fn appearance_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../ui/appearance.json")).expect("appearance schema")
+    })
+}
+fn update_appearance(current: &mut Value, args: &Value) -> Result<Value> {
+    let schema = appearance_schema();
+    let patch = args.as_object().context("需要外观参数")?;
+    if args["reset"] == true {
+        *current = schema["defaults"].clone()
+    }
+    for (key, v) in patch {
+        let valid = match key.as_str() {
+            "reset" => v.is_boolean(),
+            "fontFamily" => v.as_str().is_some_and(|s| {
+                !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+            }),
+            "fontSize" => v.as_u64().is_some_and(|n| (9..=40).contains(&n)),
+            "lineHeight" => v.as_f64().is_some_and(|n| (1.0..=2.0).contains(&n)),
+            "cursorStyle" => matches!(v.as_str(), Some("block" | "bar" | "underline")),
+            "cursorBlink" => v.is_boolean(),
+            "theme" => v
+                .as_str()
+                .is_some_and(|s| schema["themes"].get(s).is_some()),
+            _ => false,
+        };
+        ensure!(valid, "无效的外观设置 {key}");
+        if key != "reset" {
+            current[key] = v.clone()
+        }
+    }
+    Ok(current.clone())
+}
 pub fn load(dir: &Path) -> Result<Value> {
     let p = dir.join("vault.dat");
     if !p.try_exists()? {
-        return Ok(json!({"hosts":[],"snippets":[],"groups":[]}));
+        return Ok(
+            json!({"hosts":[],"snippets":[],"groups":[],"appearance":appearance_schema()["defaults"]}),
+        );
     }
     let mut v: Value = serde_json::from_slice(&protect(&fs::read(p)?, false)?)?;
+    let old = v["appearance"].take();
+    v["appearance"] = appearance_schema()["defaults"].clone();
+    if !old.is_null() {
+        update_appearance(&mut v["appearance"], &old)?;
+    }
     collect_groups(&mut v)?;
     Ok(v)
 }
@@ -75,7 +116,9 @@ pub fn public(mut v: Value) -> Value {
 pub fn change(app: &App, name: &str, a: &Value) -> Result<Value> {
     let mut vault = app.vault.lock().unwrap();
     let mut next = vault.clone();
-    let result = if name.starts_with("group.") {
+    let result = if name == "appearance.set" {
+        update_appearance(&mut next["appearance"], a)?
+    } else if name.starts_with("group.") {
         let groups = next["groups"].as_array_mut().context("无效分组列表")?;
         let label = arg(a, "label")?.trim();
         ensure!(!label.is_empty(), "请输入分组名称");
