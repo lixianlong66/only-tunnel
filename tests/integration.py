@@ -10,8 +10,12 @@ logging.getLogger('paramiko').setLevel(logging.CRITICAL)
 http=build_opener(ProxyHandler({}))
 password=secrets.token_hex()
 client_key=p.RSAKey.generate(2048)
+reject_next=threading.Event()
 class Server(p.ServerInterface):
     def check_auth_password(self,user,pw):
+        if reject_next.is_set():
+            reject_next.clear()
+            return p.AUTH_FAILED
         return p.AUTH_SUCCESSFUL if user=='tester' and pw==password else p.AUTH_FAILED
     def get_allowed_auths(self,user):return 'publickey,password'
     def check_auth_publickey(self,user,key):
@@ -26,13 +30,27 @@ class Server(p.ServerInterface):
     def check_channel_shell_request(self,ch):
         def loop():
             ch.send(b'hello> ')
-            while data:=ch.recv(1024):ch.send(b'echo:'+data)
+            while data:=ch.recv(1024):
+                if data==b'!':
+                    reject_next.set()
+                    ch.close()
+                    return
+                ch.send(b'echo:'+data)
         threading.Thread(target=loop,daemon=True).start()
         return True
+class SlowHandle(p.SFTPHandle):
+    def read(self,offset,length):
+        time.sleep(.05)
+        return super().read(offset,length)
+    def write(self,offset,data):
+        time.sleep(.025)
+        return super().write(offset,data)
+connections={}
 class Files(p.SFTPServerInterface):
     def __init__(self,server,root):
         super().__init__(server)
         self.root=root
+        connections[root.name]=server.transport
     def path(self,name):
         path=(self.root/name.lstrip('/')).resolve()
         assert path.is_relative_to(self.root)
@@ -49,7 +67,7 @@ class Files(p.SFTPServerInterface):
     def open(self,name,flags,attr):
         try:
             f=os.fdopen(os.open(self.path(name),flags|os.O_BINARY,0o600),'wb' if flags&os.O_WRONLY else 'rb')
-            h=p.SFTPHandle(flags);h.readfile=h.writefile=f;return h
+            h=(SlowHandle if name.endswith("slow.bin") else p.SFTPHandle)(flags);h.readfile=h.writefile=f;return h
         except OSError:return p.SFTP_FAILURE
     def mkdir(self,name,attr):self.path(name).mkdir();return p.SFTP_OK
     def rmdir(self,name):self.path(name).rmdir();return p.SFTP_OK
@@ -64,7 +82,7 @@ def serve(root):
         t=p.Transport(conn)
         t.add_server_key(key)
         t.set_subsystem_handler('sftp',p.SFTPServer,Files,root)
-        server=Server()
+        server=Server();server.transport=t
         try:t.start_server(server=server)
         except EOFError:return  # Fingerprint-only probes drop the transport before auth
         channel=t.accept(15)
@@ -180,6 +198,35 @@ def check():
     call('sftp.write',id=a,path='/目录/中文.txt',text='no',fail=True)
     assert call('sftp.list',id=a,path='/目录')['files'][0]['path']=='/目录/中文.txt'
     assert call('sftp.list',id=b,path='/')['files']==[]
+    connections['Shanghai'].close()
+    assert call('sftp.list',id=a,path='/目录')['files'][0]['name']=='中文.txt'
+    assert call('sftp.reconnect',id=a)['path']=='/目录'
+    print('Dropped SFTP transport recovered and manual reconnect OK')
+    slow=os.urandom(2<<20)
+    (root/'slow.bin').write_bytes(slow)
+    with ThreadPoolExecutor(1) as pool:
+        for op,args in [('upload',dict(id=a,path=str(root/'slow.bin'),dest='/目录/slow.bin')),
+                        ('copy',dict(id=a,path='/目录/slow.bin',target=b,dest='/slow.bin')),
+                        ('download',dict(id=b,path='/slow.bin',dest=str(root/'received.bin')))]:
+            job=pool.submit(call,'sftp.'+op,**args)
+            for _ in range(120):
+                active=call('app.state')['transfers']
+                if active and 0<active[0]['bytes']<len(slow):break
+                if job.done():raise AssertionError(job.result())
+                time.sleep(.04)
+            else:raise AssertionError('progress missing')
+            assert active[0]['total']==len(slow)
+            call('sftp.list',id=a,path='/')
+            call('sftp.list',id=b,path='/')
+            assert not job.done()
+            assert job.result()['bytes']==len(slow)
+            assert not call('app.state')['transfers']
+    assert (root/'received.bin').read_bytes()==slow
+    call('sftp.delete',id=b,path='/slow.bin',confirm=True)
+    call('sftp.list',id=a,path='/目录')
+    call('sftp.upload',id=a,path=str(root/'slow.bin'),dest='/目录/slow.bin',fail=True)
+    assert not call('app.state')['transfers']
+    print('Progress, navigation during upload/copy/download, cleanup and content OK')
     call('sftp.copy',id=a,target=b,path='/目录/中文.txt',dest='/copy.txt')
     assert call('sftp.read',id=b,path='/copy.txt')['text']=='hello 世界'
     call('sftp.rename',id=b,path='/copy.txt',dest='/moved.txt')
@@ -197,6 +244,7 @@ def check():
     print('Unicode, copy, rename, overwrite guard, deletion, binary roundtrip OK')
     archive_checks(a)
     t=call('terminal.open',host=hosts[0])['id']
+    call('terminal.reconnect',id=t,fail=True)
     call('terminal.resize',id=t,cols=80,rows=21)
     call('terminal.write',id=t,text='test\r')
     for _ in range(50):
@@ -225,6 +273,7 @@ def check():
             time.sleep(.1)
         subprocess.run(['node','tests/ui.mjs',f'http://127.0.0.1:{debug}'],check=True)
     if desktop:
+        assert [item['id'] for item in call('app.state')['terms']]==[t]
         a=call('app.state')['terms'][0]['pane']
         folder=root/'Shanghai'/'目录'
         with zipfile.ZipFile(folder/'changed.jar') as changed,zipfile.ZipFile(folder/'config.jar') as orig:

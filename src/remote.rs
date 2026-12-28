@@ -57,24 +57,47 @@ pub fn login(h: &Value) -> Result<Session> {
 
 pub struct Pane {
     pub meta: Mutex<Value>,
-    pub sftp: Sftp,
-    pub busy: Mutex<()>,
+    sftp: Mutex<Sftp>,
+    identity: Value,
 }
 fn slash(p: &Path) -> Result<String> {
     Ok(p.to_str()
         .context("不支持非 UTF-8 路径")?
         .replace('\\', "/"))
 }
-fn list(p: &Pane, path: &Path) -> Result<Value> {
+fn identity(h: &Value) -> Value {
+    json!([h["address"], h["port"], h["user"], h["fingerprint"]])
+}
+fn saved_host(app: &App, id: &Value, expected: &Value) -> Result<Value> {
+    let vault = app.vault.lock().unwrap();
+    let h = vault["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == *id)
+        .context("主机已删除")?;
+    ensure!(
+        identity(h) == *expected,
+        "主机连接信息已变化，请重新打开主机"
+    );
+    Ok(h.clone())
+}
+impl Pane {
+    fn connect(&self, app: &App) -> Result<Sftp> {
+        let host = self.meta.lock().unwrap()["host"].clone();
+        Ok(login(&saved_host(app, &host, &self.identity)?)?.sftp()?)
+    }
+}
+fn list(p: &Pane, s: &Sftp, path: &Path) -> Result<Value> {
     // Some Windows SFTP servers return //dir. Do not let Path::join interpret it as a UNC share.
-    let canonical = slash(&p.sftp.realpath(path)?)?;
+    let canonical = slash(&s.realpath(path)?)?;
     let real = PathBuf::from(if canonical.starts_with("//") {
         format!("/{}", canonical.trim_start_matches('/'))
     } else {
         canonical
     });
     let mut rows = vec![];
-    for (file, info) in p.sftp.readdir(&real)? {
+    for (file, info) in s.readdir(&real)? {
         let name = file
             .file_name()
             .and_then(|v| v.to_str())
@@ -96,10 +119,14 @@ pub fn open(app: &App, h: &Value, a: &Value) -> Result<Value> {
     let id = uid();
     let p = Arc::new(Pane {
         meta: Mutex::new(json!({"id":id,"host":h["id"],"label":h["label"],"path":".","rev":null})),
-        sftp: login(h)?.sftp()?,
-        busy: Mutex::new(()),
+        sftp: Mutex::new(login(h)?.sftp()?),
+        identity: identity(h),
     });
-    let v = list(&p, Path::new(a["path"].as_str().unwrap_or(".")))?;
+    let v = list(
+        &p,
+        &p.sftp.lock().unwrap(),
+        Path::new(a["path"].as_str().unwrap_or(".")),
+    )?;
     app.panes.lock().unwrap().insert(id, p);
     Ok(v)
 }
@@ -122,6 +149,77 @@ fn read_text(s: &Sftp, path: &Path) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= TEXT_LIMIT, "超过 32 MiB，请下载查看");
     Ok(bytes)
 }
+// Transfer connections never hold a directory channel or registry lock during I/O.
+fn transfer(app: &App, source: &Pane, target: &Pane, name: &str, a: &Value) -> Result<Value> {
+    let path = Path::new(arg(a, "path")?);
+    let dest = Path::new(arg(a, "dest")?);
+    let key = uid();
+    let upload = name == "sftp.upload";
+    let download = name == "sftp.download";
+    let file = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("无效文件名")?;
+    let mut status = json!({"id":key,"pane":a["id"],"target":a["target"],"name":file,"tool":name,"bytes":0,"total":null});
+    let report = |v: &Value| {
+        app.transfers.lock().unwrap().insert(key.clone(), v.clone());
+    };
+    report(&status);
+    let result = (|| -> Result<Value> {
+        let s = source.connect(app)?;
+        let (mut input, total): (Box<dyn Read>, Option<u64>) = if upload {
+            let f = fs::File::open(path)?;
+            let n = f.metadata()?.len();
+            (Box::new(f), Some(n))
+        } else {
+            let n = s.stat(path)?.size;
+            (Box::new(s.open(path)?), n)
+        };
+        status["total"] = json!(total);
+        report(&status);
+        let mut pump = |out: &mut dyn Write| -> Result<u64> {
+            let mut buf = vec![0; 128 * 1024];
+            let mut done = 0u64;
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                done += n as u64;
+                status["bytes"] = json!(done);
+                report(&status);
+            }
+            ensure!(
+                total.is_none_or(|len| len == done),
+                "源文件大小变化或传输不完整"
+            );
+            Ok(done)
+        };
+        let bytes = if download {
+            let mut out = fs::File::create_new(dest)?;
+            let n = pump(&mut out)?;
+            out.sync_all()?;
+            n
+        } else {
+            let other = if upload {
+                None
+            } else {
+                Some(target.connect(app)?)
+            };
+            let mut out = create(other.as_ref().unwrap_or(&s), dest)?;
+            let n = pump(&mut out)?;
+            out.close()?;
+            n
+        };
+        Ok(json!({"bytes":bytes}))
+    })();
+    app.transfers.lock().unwrap().remove(&key);
+    if !download {
+        target.meta.lock().unwrap()["rev"] = json!(uid());
+    }
+    result
+}
 pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
     let get = |k| -> Result<Arc<Pane>> {
         let id = arg(a, k)?;
@@ -133,11 +231,6 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
             .context("SFTP 已关闭")
     };
     let p = get("id")?;
-    let _guard = p
-        .busy
-        .try_lock()
-        .map_err(|_| anyhow!("面板正忙，请稍后重试"))?;
-    let s = &p.sftp;
     if name == "sftp.close" {
         app.panes.lock().unwrap().remove(arg(a, "id")?);
         for t in app.terms.lock().unwrap().values_mut() {
@@ -147,7 +240,46 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
         }
         return Ok(json!(true));
     }
+    if matches!(name, "sftp.upload" | "sftp.download" | "sftp.copy") {
+        let target = if name == "sftp.copy" {
+            get("target")?
+        } else {
+            p.clone()
+        };
+        return transfer(app, &p, &target, name, a);
+    }
+    // A view refresh can race a save or another refresh. Queue on this pane only.
+    let mut channel = p
+        .sftp
+        .lock()
+        .map_err(|_| anyhow!("连接异常，请重新打开面板"))?;
+    ensure!(
+        app.panes.lock().unwrap().contains_key(arg(a, "id")?),
+        "SFTP 已关闭"
+    );
+    if name == "sftp.reconnect" {
+        let meta = p.meta.lock().unwrap().clone();
+        let path = Path::new(a["path"].as_str().unwrap_or(arg(&meta, "path")?));
+        *channel = p.connect(app)?;
+        return list(&p, &channel, path);
+    }
     let path = Path::new(arg(a, "path")?);
+    if name == "sftp.list" {
+        // Retry only directory reads on a broken transport. Never replay writes.
+        return match list(&p, &channel, path) {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<ssh2::Error>().map(|e| e.code()),
+                    Some(ssh2::ErrorCode::Session(_) | ssh2::ErrorCode::SFTP(6 | 7))
+                ) =>
+            {
+                *channel = p.connect(app)?;
+                list(&p, &channel, path)
+            }
+            result => result,
+        };
+    }
+    let s = &*channel;
     if name.starts_with("archive.") {
         let result = archive::handle(s, name, a, path)?;
         if name == "archive.save" {
@@ -157,7 +289,6 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
     }
     let dest = || arg(a, "dest").map(Path::new);
     match name {
-        "sftp.list" => return list(&p, path),
         "sftp.mkdir" => s.mkdir(path, 0o755)?,
         "sftp.rename" => s.rename(path, dest()?, Some(ssh2::RenameFlags::empty()))?,
         "sftp.delete" => {
@@ -201,35 +332,6 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
                 json!(true)
             });
         }
-        "sftp.download" => {
-            let mut input = s.open(path)?;
-            let mut out = fs::File::create_new(dest()?)?;
-            let n = io::copy(&mut input, &mut out)?;
-            out.sync_all()?;
-            return Ok(json!({"bytes":n}));
-        }
-        "sftp.upload" | "sftp.copy" => {
-            let other = if name == "sftp.copy" {
-                Some(get("target")?)
-            } else {
-                None
-            };
-            let _target = other
-                .as_ref()
-                .filter(|q| !Arc::ptr_eq(&p, q))
-                .map(|q| q.busy.try_lock().map_err(|_| anyhow!("目标面板正忙")))
-                .transpose()?;
-            let mut input: Box<dyn Read> = if other.is_some() {
-                Box::new(s.open(path)?)
-            } else {
-                Box::new(fs::File::open(path)?)
-            };
-            let mut out = create(other.as_ref().map_or(s, |q| &q.sftp), dest()?)?;
-            let n = io::copy(&mut input, &mut out)?;
-            out.close()?;
-            other.as_ref().unwrap_or(&p).meta.lock().unwrap()["rev"] = json!(uid());
-            return Ok(json!({"bytes":n}));
-        }
         _ => bail!("未知 SFTP 工具"),
     };
     p.meta.lock().unwrap()["rev"] = json!(uid());
@@ -248,6 +350,7 @@ enum Input {
 }
 pub struct Terminal {
     pub meta: Value,
+    identity: Value,
     tx: mpsc::Sender<Input>,
     output: Arc<Mutex<Output>>,
 }
@@ -258,24 +361,44 @@ impl Terminal {
         meta
     }
 }
-pub fn shell(app: &App, h: &Value) -> Result<Value> {
+pub fn shell(app: &App, h: &Value, resume: Option<(&str, Value)>) -> Result<Value> {
     let s = login(h)?;
     let mut c = s.channel_session()?;
     c.request_pty("xterm-256color", None, Some((100, 30, 0, 0)))?;
     c.shell()?;
     s.set_blocking(false);
-    let id = uid();
-    let meta = json!({"id":id,"label":h["label"],"host":h["id"]});
     let (tx, rx) = mpsc::channel();
-    let output = Arc::new(Mutex::new(Output::default()));
-    app.terms.lock().unwrap().insert(
-        id,
-        Terminal {
-            meta: meta.clone(),
-            tx,
-            output: output.clone(),
-        },
-    );
+    let (meta, output) = {
+        let mut terms = app.terms.lock().unwrap();
+        if let Some((id, previous)) = resume {
+            let t = terms.get_mut(id).context("终端已关闭")?;
+            let mut o = t.output.lock().unwrap();
+            ensure!(
+                o.end.is_some() && t.meta["generation"] == previous,
+                "终端已重新连接"
+            );
+            o.end = None;
+            o.bytes
+                .extend_from_slice(b"\r\n\x1b[0m--- SSH reconnected ---\r\n");
+            t.tx = tx;
+            t.meta["generation"] = json!(uid());
+            (t.meta.clone(), t.output.clone())
+        } else {
+            let id = uid();
+            let meta = json!({"id":id,"label":h["label"],"host":h["id"],"generation":uid()});
+            let output = Arc::new(Mutex::new(Output::default()));
+            terms.insert(
+                id,
+                Terminal {
+                    meta: meta.clone(),
+                    identity: identity(h),
+                    tx,
+                    output: output.clone(),
+                },
+            );
+            (meta, output)
+        }
+    };
     thread::spawn(move || {
         let run = || -> Result<()> {
             let mut buf = [0; 32768];
@@ -321,6 +444,18 @@ pub fn terminal(app: &App, name: &str, a: &Value) -> Result<Value> {
     let mut terms = app.terms.lock().unwrap();
     let t = terms.get(id).context("终端不存在")?;
     match name {
+        "terminal.reconnect" => {
+            ensure!(t.output.lock().unwrap().end.is_some(), "终端尚未断开");
+            let host = t.meta["host"].clone();
+            let previous = t.meta["generation"].clone();
+            let expected = t.identity.clone();
+            drop(terms);
+            return shell(
+                app,
+                &saved_host(app, &host, &expected)?,
+                Some((id, previous)),
+            );
+        }
         "terminal.read" => {
             let o = t.output.lock().unwrap();
             let cursor = a["cursor"].as_u64().unwrap_or(0);

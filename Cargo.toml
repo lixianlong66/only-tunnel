@@ -1,9 +1,10 @@
 [package]
 name="only-tunnel"
-version="0.1.7"
+version="0.1.9"
 edition="2024"
 
 [dependencies]
+only-agent-sdk = { path = "../only-agent-sdk" }
 anyhow="1"
 base64="0.22"
 tiny_http="0.12"

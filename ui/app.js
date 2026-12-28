@@ -116,6 +116,13 @@ function toast(msg,error=false){notice.textContent=msg;notice.className='toast s
 const pages={hosts:[Server,'主机'],terminal:[TerminalSquare,'终端'],sftp:[FolderOpen,'SFTP'],forward:[Network,'端口转发'],snippets:[CodeXml,'命令片段'],agent:[Bot,'Agent 工具']}
 let state,info,group='',query='',last='',page,search
 const terms=new Map(),panels=new Map()
+// Labels stay in the sidebar. The Rust context filter only permits the host ID.
+const agentHost=h=>h?{label:'SSH · '+h.label,data:{host:h.id}}:null
+window.OnlyAgent?.registerContext(()=>{
+ if(page!=='terminal'||!state)return null
+ const t=state.terms.find(x=>x.id===state.view.id)||state.terms[0]
+ return t&&!t.end?agentHost(state.hosts.find(h=>h.id===t.host)):null
+})
 const appearance=appearanceController(terms,call,toast)
 async function view(page,id){group='';query='';await call('app.view',{page,id});await sync(true)}
 let revision=0
@@ -123,6 +130,9 @@ async function sync(force=false){
  const visualTicket=appearance.ticket()
  const ticket=++revision,s=await call('app.state')
  if(ticket!==revision)return
+ transfers=s.transfers||[]
+ delete s.transfers
+ for(const box of document.querySelectorAll('.transfers'))paintTransfers(box)
  appearance.receive(s.appearance,visualTicket)
  delete s.appearance
  // Preserve tab and pane order when the backend hash map grows.
@@ -132,6 +142,7 @@ async function sync(force=false){
  }
  const key=JSON.stringify(s)
  if(!force&&key===last)return
+ if(state&&(state.view.page!==s.view.page||state.view.id!==s.view.id))window.OnlyAgent?.close()
  last=key;state=s
  if(page!==s.view.page){query='';group=''}
  page=s.view.page
@@ -155,6 +166,7 @@ async function sync(force=false){
  }
  btn(dock,Plus,'',()=>chooser('terminal'),'bare','新建终端')
  const controls=el('div','controls','',dock)
+ if(window.OnlyAgent)btn(controls,Bot,'',()=>window.OnlyAgent.open(),'bare','AI 助手 · Ctrl+Shift+J')
  appearance.control(controls,page==='terminal'&&active)
  for(const [action,image,label] of [['minimize',Minus,'最小化'],['maximize',Square,'最大化 / 还原'],['close',X,'关闭窗口']]){
  btn(controls,image,'',async()=>{if(action==='close')await appearance.ready();windowAction(action)},action,label)
@@ -183,7 +195,7 @@ async function sync(force=false){
  if(['terminal','sftp'].includes(page))btn(actions,Plus,page==='sftp'?'连接主机':'新建终端',()=>chooser(page),'primary')
  if(page==='forward')btn(actions,Plus,'新建转发',newForward,'primary')
  if(page==='agent')btn(actions,Copy,'复制提示词',()=>copy(promptText()),'primary')
- status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.7</span>'
+ status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.9</span>'
  if(page!=='terminal'||!s.terms.length)status.lastElementChild.before(minimized)
  render()
 }
@@ -244,6 +256,7 @@ function library(){
  card.ondblclick=e=>{if(!e.target.closest('button'))connect('terminal',v).catch(e=>toast(e.message,true))}
  btn(bar,TerminalSquare,'',()=>connect('terminal',v),'bare','终端')
  btn(bar,FolderOpen,'',()=>connect('sftp',v),'bare','SFTP')
+ if(window.OnlyAgent)btn(bar,Bot,'',()=>window.OnlyAgent.open(agentHost(v)),'bare','交给 AI 助手')
  }else{
  btn(bar,Copy,'复制',()=>copy(v.command))
  btn(bar,Play,'插入终端',()=>select('选择终端',state.terms.filter(t=>!t.end),t=>insert(t.id,v.command)))
@@ -363,15 +376,24 @@ function terminal(){
  let chain=Promise.resolve()
  const send=text=>chain=chain.then(()=>call('terminal.write',{id,text})).catch(e=>toast(e.message,true))
  term.onData(send)
- term.onResize(({cols,rows})=>{if(!current.end)call('terminal.resize',{id,cols,rows}).catch(()=>{})})
+ term.onResize(({cols,rows})=>{if(!terms.get(id)?.ended)call('terminal.resize',{id,cols,rows}).catch(()=>{})})
  const ob=new ResizeObserver(()=>{if(node.clientWidth)fit.fit()});ob.observe(node)
  terms.set(id,{term,node,ob,fit,send,cursor:0})
  }
  const t=terms.get(id);body.append(t.node)
+ if(t.generation!==current.generation){
+  t.generation=current.generation
+  t.ended=false
+  if(!current.end)call('terminal.resize',{id,cols:t.term.cols,rows:t.term.rows}).catch(()=>{})
+ }
  requestAnimationFrame(()=>{if(t.node.isConnected){t.fit.fit();t.term.focus()}})
  const actions=el('div','bar','<span class="grow">'+esc(current.end||'SSH　·　xterm-256color')+'</span>',left)
  actions.append(draftBar(id))
- if(current.end)btn(actions,RefreshCw,'重新连接',()=>connect('terminal',{id:current.host,label:current.label}))
+ if(current.end)btn(actions,RefreshCw,'重新连接',async()=>{
+  await call('terminal.reconnect',{id})
+  if(current.pane)panels.delete(current.pane)
+  await sync(true)
+ })
  else btn(actions,CodeXml,'插入片段',()=>select('命令片段',state.snippets,v=>insert(id,v.command)))
  const panel=state.panes.find(p=>p.id===current.pane&&p.host===current.host)
  const attach=async pane=>{
@@ -387,6 +409,7 @@ function terminal(){
   }
   if(panel)return attach(null)
   let selected=state.panes.find(p=>p.host===current.host)
+  if(selected)panels.delete(selected.id)
   if(!selected){
    toast('正在连接 '+current.label+' …')
    selected=await call('sftp.open',{host:current.host})
@@ -401,7 +424,9 @@ async function pollTerminal(){
  for(const [id,t] of terms)if(t.node.isConnected&&!t.pending&&!t.ended){
  t.pending=true
  try{
+ const generation=t.generation
  const v=await call('terminal.read',{id,cursor:t.cursor})
+ if(generation!==t.generation)continue
  if(v.truncated)t.term.writeln('\r\n[早期输出已截断]')
  if(v.base64)t.term.write(Uint8Array.from(atob(v.base64),c=>c.charCodeAt(0)))
  else if(v.end)t.ended=true
@@ -481,6 +506,23 @@ async function archiveBrowser(id,file,host,edit){
   if(d.open){filter.disabled=false;renderList();filter.focus()}
  }catch(e){if(d.open){message.textContent='读取失败';el('p','err',esc(e.message),entries)}}
 }
+let transfers=[]
+function paintTransfers(box){
+ const items=transfers.filter(v=>v.pane===box.dataset.id||v.target===box.dataset.id)
+ box.replaceChildren()
+ for(const v of items){
+  const op={'sftp.upload':'上传','sftp.download':'下载','sftp.copy':'复制'}[v.tool]
+  const line=el('div','transfer','',box)
+  const label=el('span','grow','',line)
+  label.textContent=label.title=op+' · '+v.name
+  const percent=v.total?Math.min(100,Math.floor(v.bytes*100/v.total)):null
+  el('small','','',line).textContent=percent==null?(v.bytes?size(v.bytes):'准备中…'):size(v.bytes)+' / '+size(v.total)+' · '+percent+'%'
+  const progress=el('progress','','',line)
+  progress.max=100
+  if(percent!=null)progress.value=percent
+  progress.setAttribute('aria-label',label.textContent)
+ }
+}
 function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  if(!entries.length)return empty('多主机文件管理','添加多个 SFTP 面板，并排浏览目录，在主机之间复制文件。','连接主机',()=>chooser('sftp'))
  const area=el('div',hide?'panes embedded':'panes','',parent)
@@ -488,27 +530,37 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  const {id}=meta
  const shell=el('article','pane','',area)
  const bar=el('div','row paneTop','<i></i><b class="grow">'+esc(meta.label)+'</b><code>'+id.slice(0,6)+'</code>',shell)
+ btn(bar,Plug,'',()=>load(meta.path,true),'bare','重新连接 SFTP')
  if(hide)btn(bar,X,'',hide,'bare','收起 SFTP')
  else btn(bar,X,'',async()=>{await call('sftp.close',{id});await sync()},'bare','断开面板')
  const target=el('div','listing','',shell)
+ const progress=el('div','transfers','',shell);progress.dataset.id=id;paintTransfers(progress)
  const cached=panels.get(id)
  if(cached&&cached.path===meta.path&&cached.rev===meta.rev)paint(cached)
  else load(meta.path)
- async function load(path){
+ async function load(path,reconnect=false){
  if(shell.dataset.busy)return
  shell.dataset.busy='1'
  try{
- const v=await call('sftp.list',{id,path});panels.set(id,v);meta.path=v.path;meta.rev=v.rev;paint(v)
- }catch(e){toast(e.message,true);if(!target.childElementCount)btn(target,RefreshCw,'重试',()=>load(path))}
+ const v=await call(reconnect?'sftp.reconnect':'sftp.list',{id,path})
+ panels.set(id,v);meta.path=v.path;meta.rev=v.rev;paint(v)
+ if(reconnect)toast('SFTP 已重新连接')
+ }catch(e){toast(e.message,true);if(!target.childElementCount){btn(target,RefreshCw,'重试',()=>load(path,true));btn(target,Folder,'返回主目录',()=>load('.'))}}
  finally{delete shell.dataset.busy}
  }
  function paint({path,files}){
  target.replaceChildren()
  const join=(name,base=path)=>base.replace(/\/$/,'')+'/'+name
  const refresh=()=>load(path)
- const action=async(tool,args)=>{const result=await call('sftp.'+tool,{id,...args});await refresh();toast(result.bytes!=null?'已传输 '+result.bytes+' 字节':'操作完成')}
+ const action=async(tool,args)=>{
+  const result=await call('sftp.'+tool,{id,...args})
+  if(result.bytes!=null){
+   // The user may have switched directories while the transfer was running.
+   await sync();toast('已传输 '+size(result.bytes))
+  }else{await refresh();toast('操作完成')}
+ }
  const line=el('div','row path','',target)
- btn(line,ArrowUp,'',()=>load(join('..')),'bare','上一级')
+ btn(line,ArrowUp,'',()=>load(path.replace(/\/+$/,'').replace(/\/[^/]*$/,'')||'/'),'bare','上一级')
  const input=el('input','grow','',line);input.value=path;input.onkeydown=e=>{if(e.key==='Enter')load(input.value)}
  btn(line,RefreshCw,'',refresh,'bare','刷新')
  const ops=el('div','row ops','',target)
@@ -563,7 +615,7 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  select('复制到其他面板',others,async p=>{
  const dest=join(f.name,panels.get(p.id)?.path||p.path)
  const v=await call('sftp.copy',{id,...args,target:p.id,dest})
- panels.delete(p.id);await sync(true);toast('已复制 '+v.bytes+' 字节')
+ await sync();toast('已复制 '+size(v.bytes))
  })
  },'bare','跨主机复制')
  }

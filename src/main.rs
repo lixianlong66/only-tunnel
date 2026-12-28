@@ -36,6 +36,7 @@ fn arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
 struct App {
     dir: PathBuf,
     vault: Mutex<Value>,
+    transfers: Mutex<HashMap<String, Value>>,
     panes: Mutex<HashMap<String, Arc<remote::Pane>>>,
     terms: Mutex<HashMap<String, remote::Terminal>>,
     view: Mutex<Value>,
@@ -44,7 +45,7 @@ struct App {
 }
 fn tools() -> Value {
     json!({
-    "app.state":"查看主机、片段、面板、终端和当前视图",
+    "app.state":"查看主机、片段、面板、终端、传输进度 transfers 和当前视图",
     "app.view":"切换页面 · page=hosts|sftp|terminal|snippets|forward|agent, id? 终端 ID, pane? 同主机右侧面板 ID，null 收起",
     "group.create":"新建分组 · label",
     "group.rename":"重命名分组 · label, newLabel",
@@ -58,11 +59,13 @@ fn tools() -> Value {
     "forward.close":"关闭转发 · id",
     "appearance.get":"读取终端外观、默认值、字体和主题列表",
     "appearance.set":"即时应用并保存 · fontFamily?, fontSize? 9–40, lineHeight? 1–2, cursorStyle? block|bar|underline, cursorBlink?, theme?, reset?=true 恢复默认",
+    "terminal.reconnect":"原标签重连已断开的 SSH · id，可继续使用原 cursor",
     "terminal.open":"建立 SSH 终端 · host 主机 ID",
     "terminal.read":"增量读取 · id, cursor?=0，返回 text、base64 和下一 cursor",
     "terminal.write":"发送按键 · id, text，执行命令末尾加 \\r",
     "terminal.resize":"调整终端 · id, cols, rows",
     "terminal.close":"断开终端 · id",
+    "sftp.reconnect":"重建面板连接并返回目录 · id, path? 默认当前目录",
     "sftp.open":"打开独立面板 · host 主机 ID, path? 默认主目录",
     "sftp.list":"切换目录并列出文件 · id, path",
     "sftp.mkdir":"新建目录 · id, path",
@@ -85,6 +88,7 @@ impl App {
         match n {
             "app.state" => {
                 let mut v = vault::public(self.vault.lock().unwrap().clone());
+                v["transfers"] = json!(self.transfers.lock().unwrap().values().collect::<Vec<_>>());
                 v["panes"] = json!(
                     self.panes
                         .lock()
@@ -165,7 +169,7 @@ impl App {
                 if n == "forward.open" {
                     forward::open(self, &h, a)
                 } else if n == "terminal.open" {
-                    remote::shell(self, &h)
+                    remote::shell(self, &h, None)
                 } else {
                     remote::open(self, &h, a)
                 }
@@ -256,6 +260,21 @@ fn serve(server: Arc<Server>, app: Arc<App>, token: String) {
         });
     }
 }
+fn agent_context(value: &Value) -> Result<Value> {
+    let host = arg(value, "host")?;
+    ensure!(
+        host.len() == 32 && host.bytes().all(|b| b.is_ascii_hexdigit()),
+        "主机 ID 格式异常"
+    );
+    Ok(json!({"type":"ssh-host","host":host}))
+}
+#[test]
+fn only_agent_sends_host_reference() {
+    let host = uid();
+    let data=agent_context(&json!({"host":host,"secret":"example","address":"192.0.2.1","label":"local","terminal":"example"})).unwrap();
+    assert_eq!(data, json!({"type":"ssh-host","host":host}));
+    assert!(agent_context(&json!({"host":"not-an-id"})).is_err());
+}
 fn launch() -> Result<()> {
     let dir =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?).join("OnlyTunnel");
@@ -278,6 +297,7 @@ fn launch() -> Result<()> {
         endpoint: endpoint.clone(),
         view: Mutex::new(json!({"page":"hosts"})),
         terms: Mutex::default(),
+        transfers: Mutex::default(),
         panes: Mutex::default(),
         forwards: Mutex::default(),
     });
@@ -304,7 +324,11 @@ fn launch() -> Result<()> {
         .with_taskbar_icon(Some(Icon::from_resource(1, Some((64, 64).into()))?))
         .build(&events)?;
     let proxy = events.create_proxy();
+    let agent = only_agent_sdk::OnlyAgent::new("only-tunnel")?
+        .skill("only-tunnel")
+        .context(agent_context);
     let web = wry::WebViewBuilder::new()
+        .with_initialization_script(only_agent_sdk::SCRIPT)
         .with_html(include_str!("../ui/index.html"))
         .with_devtools(false)
         .with_navigation_handler({
@@ -317,6 +341,12 @@ fn launch() -> Result<()> {
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |req| {
             if let Ok(v) = serde_json::from_str::<Value>(req.body()) {
+                let reply = proxy.clone();
+                if agent.handle(&v, move |js| {
+                    let _ = reply.send_event(UiEvent::Script(js));
+                }) {
+                    return;
+                }
                 if v["name"] == "editor.load" {
                     let _ = proxy.send_event(UiEvent::LoadEditor);
                     return;

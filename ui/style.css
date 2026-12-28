@@ -229,3 +229,11 @@ dialog.archiveWindow{width:min(860px,92vw);height:78vh;padding:18px 22px;overflo
 .editorBar .readonlyNote{font-size:12px;color:#fec678;white-space:nowrap}
 
 .editorBar .editorPath{flex-shrink:2}
+
+.transfers:not(:empty){flex:none;max-height:142px;overflow:auto;background:#f7f9fa;border-top:1px solid #dae2e6;padding:3px 13px}
+.transfer{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 0;font-size:12px;color:#141729}
+.transfer span{flex:1 1 0;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.transfer small{margin:0;letter-spacing:0;font-size:11px;color:#466477;font-variant-numeric:tabular-nums}
+.transfer progress{flex:0 0 100%;height:5px;border:none;accent-color:#00886f}
+.transfer progress::-webkit-progress-bar{background:#dde6e9;border-radius:4px}
+.transfer progress::-webkit-progress-value{background:#00886f;border-radius:4px}

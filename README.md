@@ -1,8 +1,12 @@
-# Only Tunnel 0.1.7
+# Only Tunnel 0.1.9
 
 Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI 和 Agent-First Tool API，Tao / Wry 与 WebView2 承载离线界面，xterm.js 渲染终端。运行时无需 Node、Python 或 MCP。
 
 ## 开始使用
+
+**AI 助手** 使用独立的 Only Agent SDK。启动 Only TeleAgent 0.2.1，点击 Only Tunnel 右上角机器人图标或按 Ctrl+Shift+J，点击「请求配对」。核对两端验证码和应用名 `only-tunnel`，在消息中心允许。已添加的应用不需要重复创建。也可以在消息中心的「应用接入」复制该应用的令牌，点击侧栏「从剪贴板导入令牌」。旧版中心 0.2.0 仅支持导入。请不要使用飞书 App Secret 或 Only Tunnel 自己的 Tool API 令牌。
+
+从主机卡片悬停按钮或当前 SSH 终端打开助手，会附上主机 ID。可点击上下文右侧的叉号移除。名称仅用于本地预览，应用不自动上传地址、账号、密码、密钥、剪贴板或终端输出。Ctrl+Enter 发送，Esc 收起。任务经飞书发给 TeleAgent，技能字段为 `only-tunnel`，需要 TeleAgent 已能使用对应技能才能操作主机。侧栏仅保留当前窗口内的任务状态，完整记录以消息中心为准。不会自动把回复写入 SSH 终端。
 
 双击 only-tunnel.exe。系统需要 Microsoft Edge WebView2 Runtime。只允许同一 Windows 用户同时运行一个实例。
 
@@ -13,6 +17,12 @@ Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI
 3. 在 SSH 页点击「打开 SFTP」可在右侧显示同一主机的目录。优先复用该主机已打开的面板，没有时自动连接并进入远端默认目录。收起不会断开文件连接。如需断开，请进入 SFTP 页面关闭对应面板。在「SFTP」重复点击「连接主机」。每个面板独占一条 SSH 连接和一个当前目录。可重复打开同一主机。面板较多时水平滚动。
 4. 双击目录进入，双击 UTF-8 文本编辑。单击文件可在底栏下载、复制到另一面板、重命名或删除。跨主机复制经本机内存转发到目标面板当前目录。上传、下载和复制均拒绝覆盖已有文件。编辑保存允许确认后覆盖。传输中断可能留下不完整文件，请核验后处理。
 5. 「端口转发」提供本地 TCP 转发。仅绑定 127.0.0.1，目标地址从 SSH 主机访问。本机其他进程也可以访问监听端口。关闭窗口结束所有连接，删除主机记录不会主动关闭已打开的会话。
+
+## SFTP 传输与重连
+
+上传、下载和跨面板复制单独连接，传输期间可继续浏览目录。面板底部显示文件名、已传输大小、总大小和百分比。收起侧栏不会中止传输。Agent 可在另一个请求中通过 app.state 的 transfers 查询进行中的任务。传输失败可能留下部分文件，重试前请核对目标文件。
+
+重新展开 SSH 侧栏时刷新目录。目录读取遇到连接错误时自动重连一次，也可点击面板顶部的插头按钮手动重连。不会自动重放写操作。SSH 断开后点击「重新连接」在原标签发起新登录，保留历史输出、侧栏和最小化草稿，远端 shell 的工作目录和运行状态由服务器决定。
 
 ## SSH 终端外观
 
@@ -47,7 +57,7 @@ Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI
 
 ## Agent-First Tool API
 
-在「Agent 工具」查看 33 项工具、参数与完整提示词，点击「复制提示词」交给可在同一 Windows 用户下运行 PowerShell 的可信 AI。仅能聊天、无本机执行权限的 AI 无法直接访问本机回环接口。
+在「Agent 工具」查看 35 项工具、参数与完整提示词，点击「复制提示词」交给可在同一 Windows 用户下运行 PowerShell 的可信 AI。仅能聊天、无本机执行权限的 AI 无法直接访问本机回环接口。
 
 应用启动时监听随机回环端口。%LOCALAPPDATA%\OnlyTunnel\agent.json 包含当前 url 与随机 token，重启轮换，正常关闭窗口时移除。不要分享此文件。能读取它的进程具有全部工具权限，包括远程执行命令、读取终端输出和传输本地文件。提示词本身不包含 token。confirm 是调用参数，不能代替人工权限隔离。请只向可信程序授予本机访问权限。
 
@@ -79,13 +89,14 @@ GET /v1/tools 返回工具名到中文说明及参数的映射。POST /v1/call �
 
 ## 构建与测试
 
-需要 Rust MSVC、Visual Studio C++ 工具链、Perl、NASM、Node。协议测试需要安装 Paramiko 的 Python，桌面测试需要 Edge 与 PowerShell 7。
+需要同级目录 `../only-agent-sdk`、Rust MSVC、Visual Studio C++ 工具链、Perl、NASM、Node。协议测试需要安装 Paramiko 的 Python，桌面测试需要 Edge 与 PowerShell 7，侧栏模拟测试使用 Chrome。
 
 ```powershell
 npm ci
 node bundle.mjs
 cargo build --release --locked
 node tests/ui.mjs
+node tests/agent.mjs
 python -X utf8 tests/integration.py --desktop
 python -X utf8 package-release.py
 ```
