@@ -46,6 +46,7 @@ class SlowHandle(p.SFTPHandle):
         time.sleep(.025)
         return super().write(offset,data)
 connections={}
+permissions={}
 class Files(p.SFTPServerInterface):
     def __init__(self,server,root):
         super().__init__(server)
@@ -69,10 +70,16 @@ class Files(p.SFTPServerInterface):
             f=os.fdopen(os.open(self.path(name),flags|os.O_BINARY,0o600),'wb' if flags&os.O_WRONLY else 'rb')
             h=(SlowHandle if name.endswith("slow.bin") else p.SFTPHandle)(flags);h.readfile=h.writefile=f;return h
         except OSError:return p.SFTP_FAILURE
+    def chattr(self,name,attr):
+        permissions[name]=attr.st_mode
+        return p.SFTP_OK
     def mkdir(self,name,attr):self.path(name).mkdir();return p.SFTP_OK
     def rmdir(self,name):self.path(name).rmdir();return p.SFTP_OK
     def remove(self,name):self.path(name).unlink();return p.SFTP_OK
-    def rename(self,x,y):self.path(x).rename(self.path(y));return p.SFTP_OK
+    def rename(self,x,y):
+        if x.endswith('.part') and y.endswith('rollback.txt'):return p.SFTP_FAILURE
+        self.path(x).rename(self.path(y))
+        return p.SFTP_OK
 def serve(root):
     root.mkdir()
     key=p.RSAKey.generate(2048)
@@ -201,6 +208,36 @@ def check():
     connections['Shanghai'].close()
     assert call('sftp.list',id=a,path='/目录')['files'][0]['name']=='中文.txt'
     assert call('sftp.reconnect',id=a)['path']=='/目录'
+    local=root/'冲突.txt'
+    local.write_bytes(b'new contents')
+    target='/目录/冲突.txt'
+    call('sftp.write',id=a,path=target,text='old')
+    upload=dict(id=a,path=str(local),dest=target)
+    assert call('sftp.upload',**upload,conflict='ask')==dict(conflict=True,replaceable=True)
+    for i in [1,2]:
+        assert call('sftp.upload',**upload,conflict='duplicate')['dest']==f'/目录/冲突 ({i}).txt'
+    assert call('sftp.read',id=a,path=target)['text']=='old'
+    call('sftp.upload',**upload,conflict='replace')
+    assert call('sftp.read',id=a,path=target)['text']=='new contents'
+    assert call('sftp.preview',id=a,path=target)['hex'].startswith('00000000  6E')
+    call('sftp.chmod',id=a,path=target,mode='640')
+    assert permissions[target]==0o640
+    call('sftp.chmod',id=a,path=target,mode='988',fail=True)
+    call('sftp.write',id=a,path='/目录/rollback.txt',text='original')
+    call('sftp.upload',id=a,path=str(local),dest='/目录/rollback.txt',conflict='replace',fail=True)
+    assert call('sftp.read',id=a,path='/目录/rollback.txt')['text']=='original'
+    assert not list((root/'Shanghai'/'目录').glob('.only-tunnel-*'))
+    call('sftp.mkdir',id=a,path='/目录/sub')
+    call('sftp.mkdir',id=a,path='/目录/sub/empty')
+    call('sftp.write',id=a,path='/目录/sub/demo',text='copy tree')
+    call('sftp.copy',id=a,target=b,path='/目录/sub',dest='/tree')
+    assert call('sftp.read',id=b,path='/tree/demo')['text']=='copy tree'
+    assert (root/'Beijing/tree/empty').is_dir()
+    assert not call('sftp.upload',id=a,path=str(local),dest='/目录/sub',conflict='ask')['replaceable']
+    call('sftp.upload',id=a,path=str(local),dest='/目录/sub',conflict='replace',fail=True)
+    local.write_bytes(b'desktop replace')
+    (root/'drag.txt').write_bytes(b'dropped')
+    print('Upload conflicts, rollback, chmod, preview and directory copy OK')
     print('Dropped SFTP transport recovered and manual reconnect OK')
     slow=os.urandom(2<<20)
     (root/'slow.bin').write_bytes(slow)
@@ -271,7 +308,9 @@ def check():
                     if any(page.get('title')=='Only Tunnel' for page in json.load(res)):break
             except OSError:pass
             time.sleep(.1)
-        subprocess.run(['node','tests/ui.mjs',f'http://127.0.0.1:{debug}'],check=True)
+        subprocess.run(['node','tests/ui.mjs',f'http://127.0.0.1:{debug}',str(root/'冲突.txt'),str(root/'drag.txt')],check=True)
+        assert (root/'Shanghai/目录/冲突.txt').read_bytes()==b'desktop replace'
+        assert (root/'Shanghai/目录/drag.txt').read_bytes()==b'dropped'
     if desktop:
         assert [item['id'] for item in call('app.state')['terms']]==[t]
         a=call('app.state')['terms'][0]['pane']

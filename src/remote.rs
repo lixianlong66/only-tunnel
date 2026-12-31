@@ -102,7 +102,7 @@ fn list(p: &Pane, s: &Sftp, path: &Path) -> Result<Value> {
             .file_name()
             .and_then(|v| v.to_str())
             .context("无效文件名")?;
-        rows.push(json!({"name":name,"path":slash(&file)?,"dir":info.is_dir(),"link":info.file_type().is_symlink(),"size":info.size,"mtime":info.mtime}));
+        rows.push(json!({"name":name,"path":slash(&file)?,"dir":info.is_dir(),"link":info.file_type().is_symlink(),"size":info.size,"mtime":info.mtime,"mode":info.perm.map(|v|format!("{:03o}",v&0o7777))}));
     }
     rows.sort_by(|x, y| {
         y["dir"]
@@ -149,6 +149,168 @@ fn read_text(s: &Sftp, path: &Path) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= TEXT_LIMIT, "超过 32 MiB，请下载查看");
     Ok(bytes)
 }
+fn chmod(s: &Sftp, path: &Path, perm: u32) -> Result<()> {
+    s.setstat(
+        path,
+        ssh2::FileStat {
+            perm: Some(perm),
+            size: None,
+            uid: None,
+            gid: None,
+            atime: None,
+            mtime: None,
+        },
+    )?;
+    Ok(())
+}
+
+fn existing(s: &Sftp, path: &Path) -> Result<Option<ssh2::FileStat>> {
+    match s.lstat(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn upload_file(
+    s: &Sftp,
+    dest: &Path,
+    policy: &str,
+    mut pump: impl FnMut(&mut dyn Write) -> Result<u64>,
+) -> Result<Value> {
+    ensure!(
+        matches!(policy, "fail" | "ask" | "duplicate" | "replace"),
+        "未知重名处理方式"
+    );
+    let mut output = dest.to_owned();
+    let stem = dest
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("文件名无效")?;
+    let ext = dest
+        .extension()
+        .and_then(|v| v.to_str())
+        .map(|v| format!(".{v}"))
+        .unwrap_or_default();
+    for index in 1..=1000 {
+        match create(s, &output) {
+            Ok(mut file) => {
+                let n = pump(&mut file)?;
+                file.close()?;
+                return Ok(json!({"bytes":n,"dest":slash(&output)?}));
+            }
+            Err(error) => {
+                let Some(info) = existing(s, &output)? else {
+                    return Err(error);
+                };
+                match policy {
+                    "ask" => return Ok(json!({"conflict":true,"replaceable":info.is_file()})),
+                    "duplicate" => output = dest.with_file_name(format!("{stem} ({index}){ext}")),
+                    "replace" => {
+                        ensure!(info.is_file(), "只能替换普通文件");
+                        let temp = dest.with_file_name(format!(".only-tunnel-{}.part", uid()));
+                        let mut file = create(s, &temp)?;
+                        let result = (|| -> Result<Value> {
+                            let n = pump(&mut file)?;
+                            file.close()?;
+                            if let Some(mode) = info.perm {
+                                chmod(s, &temp, mode & 0o777)?;
+                            }
+                            let current = s.lstat(dest)?;
+                            ensure!(
+                                current.is_file()
+                                    && current.size == info.size
+                                    && current.mtime == info.mtime,
+                                "上传期间目标已变化，未替换"
+                            );
+                            // SFTP v3 servers may reject renaming over an existing file.
+                            let backup = dest.with_file_name(format!(".only-tunnel-{}.bak", uid()));
+                            let exclusive = Some(ssh2::RenameFlags::empty());
+                            s.rename(dest, &backup, exclusive)?;
+                            if let Err(e) = s.rename(&temp, dest, exclusive) {
+                                s.rename(&backup, dest, exclusive).with_context(|| {
+                                    format!("替换未完成，请核查原文件备份 {}", backup.display())
+                                })?;
+                                return Err(e.into());
+                            }
+                            s.unlink(&backup).with_context(|| {
+                                format!("已替换，请手动清理备份 {}", backup.display())
+                            })?;
+                            Ok(json!({"bytes":n,"dest":slash(dest)?}))
+                        })();
+                        if result.is_err() {
+                            let _ = s.unlink(&temp);
+                        }
+                        return result;
+                    }
+                    _ => bail!("目标已存在，未覆盖"),
+                }
+            }
+        }
+    }
+    bail!("同名文件过多，请重新命名")
+}
+
+// Snapshot the tree before creating any destination, including on the same host.
+fn copy_tree(
+    src: &Sftp,
+    dst: &Sftp,
+    path: &Path,
+    dest: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<u64> {
+    let mut dirs = vec![(path.to_owned(), dest.to_owned())];
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < dirs.len() {
+        let (from, to) = dirs[i].clone();
+        i += 1;
+        for (entry, stat) in src.readdir(&from)? {
+            let leaf = entry
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("文件名无效")?;
+            ensure!(
+                from.join(leaf) == entry && !leaf.contains([':', '/', char::from(92)]),
+                "目录项路径无效"
+            );
+            let out = to.join(leaf);
+            if stat.is_dir() {
+                dirs.push((entry, out));
+            } else {
+                ensure!(stat.is_file(), "不复制链接或特殊文件 {}", entry.display());
+                total = total
+                    .checked_add(stat.size.context("无法读取大小")?)
+                    .context("目录过大")?;
+                files.push((entry, out));
+            }
+            ensure!(dirs.len() + files.len() <= 100000, "目录超过十万项");
+        }
+    }
+    progress(0, total);
+    for (_, to) in dirs {
+        dst.mkdir(&to, 0o755)?;
+    }
+    let mut done = 0;
+    let mut buf = vec![0; 128 * 1024];
+    for (from, to) in files {
+        let mut input = src.open(&from)?;
+        let mut output = create(dst, &to)?;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+            done += n as u64;
+            progress(done, total);
+        }
+        output.close()?;
+    }
+    ensure!(done == total, "源文件大小已变化，请核对复制结果");
+    Ok(done)
+}
 // Transfer connections never hold a directory channel or registry lock during I/O.
 fn transfer(app: &App, source: &Pane, target: &Pane, name: &str, a: &Value) -> Result<Value> {
     let path = Path::new(arg(a, "path")?);
@@ -167,8 +329,18 @@ fn transfer(app: &App, source: &Pane, target: &Pane, name: &str, a: &Value) -> R
     report(&status);
     let result = (|| -> Result<Value> {
         let s = source.connect(app)?;
+        if name == "sftp.copy" && s.lstat(path)?.is_dir() {
+            let dst = target.connect(app)?;
+            let bytes = copy_tree(&s, &dst, path, dest, |done, total| {
+                status["bytes"] = json!(done);
+                status["total"] = json!(total);
+                report(&status);
+            })?;
+            return Ok(json!({"bytes":bytes}));
+        }
         let (mut input, total): (Box<dyn Read>, Option<u64>) = if upload {
             let f = fs::File::open(path)?;
+            ensure!(f.metadata()?.is_file(), "请拖入普通文件");
             let n = f.metadata()?.len();
             (Box::new(f), Some(n))
         } else {
@@ -202,12 +374,11 @@ fn transfer(app: &App, source: &Pane, target: &Pane, name: &str, a: &Value) -> R
             out.sync_all()?;
             n
         } else {
-            let other = if upload {
-                None
-            } else {
-                Some(target.connect(app)?)
-            };
-            let mut out = create(other.as_ref().unwrap_or(&s), dest)?;
+            if upload {
+                return upload_file(&s, dest, a["conflict"].as_str().unwrap_or("fail"), pump);
+            }
+            let other = target.connect(app)?;
+            let mut out = create(&other, dest)?;
             let n = pump(&mut out)?;
             out.close()?;
             n
@@ -289,6 +460,18 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
     }
     let dest = || arg(a, "dest").map(Path::new);
     match name {
+        "sftp.chmod" => {
+            let mode = arg(a, "mode")?;
+            ensure!(
+                (3..=4).contains(&mode.len()) && mode.bytes().all(|c| matches!(c, b'0'..=b'7')),
+                "请输入三至四位八进制权限"
+            );
+            ensure!(
+                !s.lstat(path)?.file_type().is_symlink(),
+                "不修改符号链接权限"
+            );
+            chmod(s, path, u32::from_str_radix(mode, 8)?)?;
+        }
         "sftp.mkdir" => s.mkdir(path, 0o755)?,
         "sftp.rename" => s.rename(path, dest()?, Some(ssh2::RenameFlags::empty()))?,
         "sftp.delete" => {
@@ -298,6 +481,36 @@ pub fn files(app: &App, name: &str, a: &Value) -> Result<Value> {
             } else {
                 s.unlink(path)?
             }
+        }
+        "sftp.preview" => {
+            let mut buf = Vec::new();
+            s.open(path)?.take(4097).read_to_end(&mut buf)?;
+            let truncated = buf.len() > 4096;
+            buf.truncate(4096);
+            let hex = buf
+                .chunks(16)
+                .enumerate()
+                .map(|(i, row)| {
+                    let bytes = row
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let text: String = row
+                        .iter()
+                        .map(|b| {
+                            if b.is_ascii_graphic() {
+                                *b as char
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect();
+                    format!("{:08X}  {bytes:47}  {text}", i * 16)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(json!({"hex":hex,"truncated":truncated}));
         }
         "sftp.read" => {
             let bytes = read_text(s, path)?;

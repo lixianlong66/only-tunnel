@@ -75,9 +75,11 @@ fn tools() -> Value {
     "archive.list":"浏览 ZIP/JAR/WAR/TAR/TGZ/TAR.GZ/GZ · id 面板, path 远端包路径",
     "archive.read":"读取包内文件 · id, path, entry 包内路径, revision? 包版本",
     "archive.save":"将修改另存为新包 · id, path, entry, text, revision 原包版本, dest 同目录新包绝对路径",
-    "sftp.upload":"上传 · id, path 本地文件, dest 远端文件",
+    "sftp.preview":"十六进制预览前 4 KiB · id, path",
+    "sftp.chmod":"编辑文件或目录权限 · id, path, mode 三至四位八进制字符串",
+    "sftp.upload":"上传 · id, path 本地文件, dest 远端文件，conflict? 默认拒绝，ask 返回冲突，duplicate 保留两份，replace 经确认后替换普通文件",
     "sftp.download":"下载 · id, path 远端文件, dest 本地文件",
-    "sftp.copy":"跨面板复制 · id, path, target 目标面板 ID, dest 目标文件",
+    "sftp.copy":"跨面板复制文件或目录 · id, path, target 目标面板 ID, dest 目标文件",
     "sftp.delete":"删除文件或空目录 · id, path, confirm=true",
     "sftp.close":"关闭面板 · id"
     })
@@ -194,6 +196,7 @@ impl App {
                     .map(|_| json!(true))
                     .map_err(|_| anyhow!("无法写入剪贴板，请重试"))
             }),
+            "pick.upload" if ui => Ok(json!(rfd::FileDialog::new().pick_files())),
             "pick" if ui => {
                 let dialog = rfd::FileDialog::new();
                 let file = if let Some(filename) = a["save"].as_str() {
@@ -327,7 +330,23 @@ fn launch() -> Result<()> {
     let agent = only_agent_sdk::OnlyAgent::new("only-tunnel")?
         .skill("only-tunnel")
         .context(agent_context);
+    use wry::{DragDropEvent, WebViewBuilderExtWindows};
+    let drag_proxy = proxy.clone();
     let web = wry::WebViewBuilder::new()
+        .with_default_context_menus(false)
+        .with_drag_drop_handler(move |event| {
+            let data = match event {
+                DragDropEvent::Enter { position, .. } | DragDropEvent::Over { position } => {
+                    json!({"position":position})
+                }
+                DragDropEvent::Drop { position, paths } => {
+                    json!({"position":position,"paths":paths})
+                }
+                _ => Value::Null,
+            };
+            let _ = drag_proxy.send_event(UiEvent::Script(format!("window.sftpDrop?.({data})")));
+            true
+        })
         .with_initialization_script(only_agent_sdk::SCRIPT)
         .with_html(include_str!("../ui/index.html"))
         .with_devtools(false)

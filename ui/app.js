@@ -143,6 +143,7 @@ async function sync(force=false){
  const key=JSON.stringify(s)
  if(!force&&key===last)return
  if(state&&(state.view.page!==s.view.page||state.view.id!==s.view.id))window.OnlyAgent?.close()
+ closeMenu()
  last=key;state=s
  if(page!==s.view.page){query='';group=''}
  page=s.view.page
@@ -195,7 +196,7 @@ async function sync(force=false){
  if(['terminal','sftp'].includes(page))btn(actions,Plus,page==='sftp'?'连接主机':'新建终端',()=>chooser(page),'primary')
  if(page==='forward')btn(actions,Plus,'新建转发',newForward,'primary')
  if(page==='agent')btn(actions,Copy,'复制提示词',()=>copy(promptText()),'primary')
- status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.9</span>'
+ status.innerHTML='<span><i></i> 本机 API 已就绪</span><span>'+s.terms.filter(t=>!t.end).length+' 个终端　 ·　 '+s.panes.length+' 个 SFTP 面板</span><span>Only Tunnel　v0.1.10</span>'
  if(page!=='terminal'||!s.terms.length)status.lastElementChild.before(minimized)
  render()
 }
@@ -506,6 +507,109 @@ async function archiveBrowser(id,file,host,edit){
   if(d.open){filter.disabled=false;renderList();filter.focus()}
  }catch(e){if(d.open){message.textContent='读取失败';el('p','err',esc(e.message),entries)}}
 }
+// Suppress only the browser action. Terminal and editor paste listeners still run.
+document.addEventListener('contextmenu',event=>event.preventDefault(),true)
+function closeMenu(){document.querySelector('.fileMenu')?.remove()}
+document.addEventListener('pointerdown',e=>{if(!e.target.closest('.fileMenu'))closeMenu()},true)
+window.addEventListener('blur',closeMenu)
+window.addEventListener('resize',closeMenu)
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()})
+function fileMenu(event,items){
+ closeMenu()
+ const menu=el('div','fileMenu','',document.body)
+ menu.setAttribute('role','menu')
+ for(const [title,run] of items){
+  const b=btn(menu,null,title,()=>{closeMenu();return run()},title==='删除'?'remove':'')
+  b.setAttribute('role','menuitem')
+ }
+ const {width,height}=menu.getBoundingClientRect()
+ menu.style.left=Math.max(4,Math.min(event.clientX,innerWidth-width-5))+'px'
+ menu.style.top=Math.max(4,Math.min(event.clientY,innerHeight-height-5))+'px'
+ menu.firstChild.focus({preventScroll:true})
+ menu.onkeydown=e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+   e.preventDefault()
+   const next=e.key==='ArrowDown'?e.target.nextSibling||menu.firstChild:e.target.previousSibling||menu.lastChild
+   next.focus()
+  }
+ }
+ menu.onfocusout=e=>{if(!menu.contains(e.relatedTarget))menu.remove()}
+}
+function conflictDialog(host,dest,replaceable){
+ return new Promise(resolve=>{
+  const d=dialog('文件已存在')
+  d.className='fileConflict'
+  el('p','','',d).textContent=host+' · '+dest
+  el('p','','',d).textContent=replaceable?'目标位置有同名文件。保留两份会为上传文件自动添加编号。':'目标是目录、链接或特殊文件，仅可另存副本。'
+  const bar=el('div','row','',d)
+  for(const [label,value] of [['停止','stop'],['跳过','skip'],['替换','replace'],['保留两份','duplicate']]){
+   const b=btn(bar,null,label,()=>d.close(value),value)
+   if(value==='replace'&&!replaceable)b.disabled=true
+  }
+  d.addEventListener('close',()=>resolve(d.returnValue||'stop'),{once:true})
+ })
+}
+async function uploadBatch(meta,path,paths){
+ if(!paths?.length)return
+ const {id,label}=meta
+ let count=0,skipped=0
+ for(const file of paths){
+  const dest=path.replace(/\/$/,'')+'/'+file.split(/[\\/]/).pop()
+  const send=conflict=>call('sftp.upload',{id,path:file,dest,conflict})
+  let result=await send('ask')
+  if(result.conflict){
+   const choice=await conflictDialog(label,dest,result.replaceable)
+   if(choice==='stop')return toast('已停止，已上传 '+count+' 个文件')
+   if(choice==='skip'){skipped++;continue}
+   result=await send(choice)
+  }
+  count++
+  await sync()
+ }
+ toast('已上传 '+count+' 个文件'+(skipped?'，跳过 '+skipped+' 个':''))
+}
+window.sftpDrop=data=>{
+ document.querySelectorAll('.pane.dropping').forEach(p=>p.classList.remove('dropping'))
+ if(!data||$('dialog[open]'))return
+ const [x,y]=data.position.map(n=>n/window.devicePixelRatio)
+ const pane=document.elementFromPoint(x,y)?.closest('.pane')
+ if(!pane?.upload||pane.dataset.busy)return
+ if(data.paths)pane.upload(data.paths).catch(e=>toast(e.message,true))
+ else pane.classList.add('dropping')
+}
+function permissions(file,apply){
+ const d=dialog('编辑权限')
+ d.classList.add('permissions')
+ el('p','','',d).textContent=file.name
+ const mode=el('input','','',d)
+ mode.placeholder='八进制权限，例如 755'
+ mode.value=file.mode||''
+ mode.maxLength=4
+ mode.setAttribute('aria-label','八进制权限')
+ const table=el('div','permGrid','',d)
+ const checks=[]
+ for(const title of ['','读取','写入','执行'])el('span','',title,table)
+ for(const title of ['所有者','用户组','其他人']){
+  el('span','',title,table)
+  for(let i=0;i<3;i++){
+   const box=el('input','','',table)
+   box.type='checkbox'
+   box.setAttribute('aria-label',title+['读取','写入','执行'][i])
+   checks.push(box)
+   box.onchange=()=>{
+    const bits=checks.reduce((n,c)=>n*2+Number(c.checked),0)
+    mode.value=(mode.value.length===4?mode.value[0]:'')+bits.toString(8).padStart(3,'0')
+   }
+  }
+ }
+ mode.oninput=()=>checks.forEach((box,i)=>box.checked=!!(parseInt(mode.value,8)&(256>>i)))
+ mode.oninput()
+ btn(d,Save,'应用权限',async()=>{
+  if(!/^[0-7]{3,4}$/.test(mode.value)){mode.setCustomValidity('请输入三至四位八进制权限');mode.reportValidity();return}
+  d.close();await apply(mode.value)
+ },'submit')
+ mode.addEventListener('input',()=>mode.setCustomValidity(''))
+}
 let transfers=[]
 function paintTransfers(box){
  const items=transfers.filter(v=>v.pane===box.dataset.id||v.target===box.dataset.id)
@@ -564,14 +668,17 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
  const input=el('input','grow','',line);input.value=path;input.onkeydown=e=>{if(e.key==='Enter')load(input.value)}
  btn(line,RefreshCw,'',refresh,'bare','刷新')
  const ops=el('div','row ops','',target)
- btn(ops,Upload,'上传',async()=>{const file=await call('pick');if(file)await action('upload',{path:file,dest:join(file.split(/[\\/]/).pop())})})
- btn(ops,FolderPlus,'新建目录',async()=>{const name=prompt('新目录名称');if(name)await action('mkdir',{path:join(name)})})
+ shell.upload=paths=>uploadBatch(meta,path,paths)
+ const upload=async()=>uploadBatch(meta,path,await call('pick.upload'))
+ const mkdir=async()=>{const name=prompt('新目录名称');if(name)await action('mkdir',{path:join(name)})}
+ btn(ops,Upload,'上传',upload)
+ btn(ops,FolderPlus,'新建目录',mkdir)
  btn(ops,FilePlus,'',()=>edit(),'','新建文本文件')
  const rows=el('div','rows','',target)
  const bottom=el('div','bottom',files.length+' 个项目',target)
  let active
- async function edit(file,member){
- if(file&&!member&&archivePattern.test(file.name))return archiveBrowser(id,file,meta.label,edit)
+ async function edit(file,member,asText=false){
+ if(!asText&&file&&!member&&archivePattern.test(file.name))return archiveBrowser(id,file,meta.label,edit)
  const key=JSON.stringify([id,file?.path??path,!!file,member?.entry])
  const existing=[...draftBar(sessionId).children].find(b=>b.dataset.key===key)
  if(existing){member?.dialog.close();existing.click();return}
@@ -598,31 +705,54 @@ function files(parent=content,entries=state.panes,hide=null,sessionId=null){
   if(member)return '已另存为 '+result.path
  }})
  }
+ rows.oncontextmenu=e=>fileMenu(e,[['上传',upload],['刷新',refresh],['新建目录',mkdir]])
  if(!files.length)el('p','blank','空目录',rows)
  for(const f of files){
  const row=el('div','file','',rows)
  const name=el('button','bare grow',icon(f.dir?Folder:f.link?Link:archivePattern.test(f.name)?Archive:File)+esc(f.name),row);name.title=f.name
  el('span','muted',f.dir?'—':size(f.size),row)
- row.onclick=()=>{
- active?.classList.remove('chosen');active=row;row.classList.add('chosen')
- bottom.innerHTML='<span class="grow">'+esc(f.name)+'</span>'
  const args={path:f.path}
- if(!f.dir){
- btn(bottom,Download,'',async()=>{const dest=await call('pick',{save:f.name});if(dest)await action('download',{...args,dest})},'bare','下载')
- btn(bottom,Copy,'',()=>{
- const others=state.panes.filter(p=>p.id!==id).map(p=>({...p,label:p.label+' · '+p.id.slice(0,6)+'　'+p.path}))
- if(!others.length)return toast('请先连接另一个 SFTP 面板')
- select('复制到其他面板',others,async p=>{
- const dest=join(f.name,panels.get(p.id)?.path||p.path)
- const v=await call('sftp.copy',{id,...args,target:p.id,dest})
- await sync();toast('已复制 '+size(v.bytes))
- })
- },'bare','跨主机复制')
+ const open=()=>f.dir||f.link?load(f.path):edit(f)
+ const openWith=()=>select('打开方式',[
+  {label:'文本编辑器',run:()=>edit(f,null,true)},
+  {label:'十六进制预览',run:async()=>{
+   const data=await call('sftp.preview',{id,...args})
+   const d=dialog(f.name)
+   d.classList.add('hexPreview')
+   el('pre','','',d).textContent=data.hex||'空文件'
+   if(data.truncated)el('p','','仅显示前 4 KiB',d)
+  }},
+  ...(archivePattern.test(f.name)?[{label:'压缩包浏览器',run:open}]:[])
+ ],v=>v.run())
+ const copyTo=()=>{
+  const others=state.panes.filter(p=>p.id!==id).map(p=>({...p,label:p.label+' · '+p.id.slice(0,6)+'　'+p.path}))
+  if(!others.length)return toast('请先连接另一个 SFTP 面板')
+  select('复制到其他面板',others,async p=>{
+   const dest=join(f.name,panels.get(p.id)?.path||p.path)
+   const v=await call('sftp.copy',{id,...args,target:p.id,dest})
+   await sync();toast('已复制 '+size(v.bytes))
+  })
  }
- btn(bottom,Pencil,'',async()=>{const dest=prompt('重命名',f.name);if(dest&&dest!==f.name)await action('rename',{...args,dest:join(dest)})},'bare','重命名')
- btn(bottom,Trash2,'',async()=>{if(confirm('在 '+meta.label+' 删除 '+f.path+'？'))await action('delete',{...args,confirm:true})},'bare danger','删除')
+ const rename=async()=>{const dest=prompt('重命名',f.name);if(dest&&dest!==f.name)await action('rename',{...args,dest:join(dest)})}
+ const remove=async()=>{if(confirm('在 '+meta.label+' 删除 '+f.path+'？'))await action('delete',{...args,confirm:true})}
+ row.onclick=()=>{
+  active?.classList.remove('chosen');active=row;row.classList.add('chosen')
+  bottom.innerHTML='<span class="grow">'+esc(f.name)+'</span>'
+  if(!f.dir)btn(bottom,Download,'',async()=>{const dest=await call('pick',{save:f.name});if(dest)await action('download',{...args,dest})},'bare','下载')
+  btn(bottom,Copy,'',copyTo,'bare','跨主机复制')
+  btn(bottom,Pencil,'',rename,'bare','重命名')
+  btn(bottom,Trash2,'',remove,'bare danger','删除')
  }
- name.ondblclick=async()=>{try{if(f.dir||f.link)await load(f.path);else await edit(f)}catch(e){toast(e.message,true)}}
+ row.oncontextmenu=e=>{
+  e.stopPropagation()
+  row.onclick()
+  fileMenu(e,[
+   ...(!f.dir?[['打开',open],['打开方式…',openWith]]:[]),
+   ['复制到目标目录',copyTo],['重命名',rename],['删除',remove],['刷新',refresh],['新建目录',mkdir],
+   ['编辑权限',()=>permissions(f,mode=>action('chmod',{...args,mode}))]
+  ])
+ }
+ name.ondblclick=async()=>{try{await open()}catch(e){toast(e.message,true)}}
  row.ondblclick=e=>{if(!name.contains(e.target))name.ondblclick()}
  name.onkeydown=e=>{if(e.key==='Enter')name.ondblclick()}
  }

@@ -237,3 +237,24 @@ dialog.archiveWindow{width:min(860px,92vw);height:78vh;padding:18px 22px;overflo
 .transfer progress{flex:0 0 100%;height:5px;border:none;accent-color:#00886f}
 .transfer progress::-webkit-progress-bar{background:#dde6e9;border-radius:4px}
 .transfer progress::-webkit-progress-value{background:#00886f;border-radius:4px}
+
+.fileMenu{position:fixed;z-index:10000;background:#f7f9fa;border:1px solid #dce3e6;box-shadow:0 10px 32px #14172933,0 2px 6px #14172912;border-radius:11px;width:190px;padding:5px;max-height:calc(100vh - 10px);overflow:auto}
+.fileMenu button{display:flex;width:100%;height:36px;justify-content:flex-start;padding:0 13px;background:transparent;font-weight:400;color:#24293c}
+.fileMenu button:hover,.fileMenu button:focus-visible{background:#e4ebef}
+.fileMenu .remove{color:#d52e42}
+.pane.dropping{position:relative}
+.pane.dropping:after{content:'松开以上传到当前目录';position:absolute;inset:6px;border-radius:10px;border:2px dashed #008e76;background:#effff9ed;color:#006654;display:grid;place-items:center;font-weight:600;pointer-events:none}
+dialog.fileConflict{padding:0;border:0;width:485px;overflow:hidden}
+.fileConflict>.row:first-child{background:#272b3e;padding:15px 20px;color:white}
+.fileConflict h2{font-size:16px;margin:0}
+.fileConflict .square{color:white}
+.fileConflict p,.permissions p{overflow-wrap:anywhere}
+.fileConflict p{padding:0 23px;margin:16px 0 0;color:#272b3e}
+.fileConflict>.row:last-child{padding:22px;gap:9px}
+.fileConflict .stop{margin-right:auto;background:#db4453;color:white}
+.fileConflict .skip{background:transparent;color:#272b3e}
+.fileConflict .duplicate{background:#147bd6;color:white}
+.permGrid{display:grid;grid-template-columns:1.4fr repeat(3,1fr);gap:14px;align-items:center;justify-items:center;margin:16px 0}
+.permGrid input{width:16px;height:16px;accent-color:#00886f}
+dialog.hexPreview{width:min(780px,90vw)}
+.hexPreview pre{white-space:pre;overflow:auto;max-height:65vh;padding:12px}

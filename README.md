@@ -1,4 +1,4 @@
-# Only Tunnel 0.1.9
+# Only Tunnel 0.1.10
 
 Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI 和 Agent-First Tool API，Tao / Wry 与 WebView2 承载离线界面，xterm.js 渲染终端。运行时无需 Node、Python 或 MCP。
 
@@ -15,8 +15,14 @@ Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI
 1. 在「主机」点击「新建主机」，输入地址、端口、用户名及密码，或填写本地私钥路径和对应口令。保存时需能访问该服务器。通过管理员或独立可信渠道核对 SHA256 主机密钥指纹后再确认。密钥变化会阻止认证，核实后可重新建档。
 2. 双击主机卡片打开终端，悬停可编辑、删除或打开 SFTP。终端标签、文件面板在页面切换时保留。命令片段可以插入当前终端，多行内容可能立即执行。
 3. 在 SSH 页点击「打开 SFTP」可在右侧显示同一主机的目录。优先复用该主机已打开的面板，没有时自动连接并进入远端默认目录。收起不会断开文件连接。如需断开，请进入 SFTP 页面关闭对应面板。在「SFTP」重复点击「连接主机」。每个面板独占一条 SSH 连接和一个当前目录。可重复打开同一主机。面板较多时水平滚动。
-4. 双击目录进入，双击 UTF-8 文本编辑。单击文件可在底栏下载、复制到另一面板、重命名或删除。跨主机复制经本机内存转发到目标面板当前目录。上传、下载和复制均拒绝覆盖已有文件。编辑保存允许确认后覆盖。传输中断可能留下不完整文件，请核验后处理。
+4. 双击目录进入，双击 UTF-8 文本编辑。单击文件可在底栏下载、复制到另一面板、重命名或删除。跨主机复制经本机内存转发到目标面板当前目录。下载、跨面板复制和默认 API 上传均拒绝覆盖已有文件。编辑保存允许确认后覆盖。传输中断可能留下不完整文件，请核验后处理。
 5. 「端口转发」提供本地 TCP 转发。仅绑定 127.0.0.1，目标地址从 SSH 主机访问。本机其他进程也可以访问监听端口。关闭窗口结束所有连接，删除主机记录不会主动关闭已打开的会话。
+
+## SFTP 菜单与文件上传
+
+全局关闭 WebView2 默认菜单。终端和编辑器保留右键粘贴。右键文件可打开、选择打开方式、复制到目标目录、重命名、删除、刷新、新建目录或编辑权限。打开方式包括内置文本编辑器、十六进制预览（前 4 KiB）和适用的压缩包浏览器。目录菜单省略前两项。权限支持勾选读写执行位或输入三至四位八进制值，服务器需支持 SETSTAT。复制目录包含子目录和空目录，拒绝链接、特殊文件和超过十万项的目录树。删除目录仅支持空目录。
+
+从 Windows 资源管理器拖入一个或多个普通文件，或点击「上传」多选文件，按顺序上传到目标面板当时显示的目录。遇到同名项时可停止本批、跳过当前项、替换普通文件或保留两份（自动编号）。关窗或 Esc 停止本批，不撤销已完成的上传。替换会先在同目录写入临时文件，保留原文件的普通权限位，再改名切换。需要所在目录有创建、重命名和删除权限。替换不是原子操作，属主、ACL 等可能改变。断线时请核查目标文件和 .only-tunnel- 开头的临时文件或备份。
 
 ## SFTP 传输与重连
 
@@ -57,7 +63,7 @@ Windows x64 本地 SSH 工作台。Rust 负责 SSH、SFTP、本地转发、DPAPI
 
 ## Agent-First Tool API
 
-在「Agent 工具」查看 35 项工具、参数与完整提示词，点击「复制提示词」交给可在同一 Windows 用户下运行 PowerShell 的可信 AI。仅能聊天、无本机执行权限的 AI 无法直接访问本机回环接口。
+在「Agent 工具」查看 37 项工具、参数与完整提示词，点击「复制提示词」交给可在同一 Windows 用户下运行 PowerShell 的可信 AI。仅能聊天、无本机执行权限的 AI 无法直接访问本机回环接口。
 
 应用启动时监听随机回环端口。%LOCALAPPDATA%\OnlyTunnel\agent.json 包含当前 url 与随机 token，重启轮换，正常关闭窗口时移除。不要分享此文件。能读取它的进程具有全部工具权限，包括远程执行命令、读取终端输出和传输本地文件。提示词本身不包含 token。confirm 是调用参数，不能代替人工权限隔离。请只向可信程序授予本机访问权限。
 
@@ -77,7 +83,8 @@ GET /v1/tools 返回工具名到中文说明及参数的映射。POST /v1/call �
 
 - host.probe 仅读取指纹，host.save 需要已核实的 fingerprint。主机 ID 传给 terminal.open、sftp.open、forward.open 的 host。app.state 返回的主机不含 secret，但片段、会话输出和路径可能敏感。
 - terminal.write 发送原始文本，执行命令请附回车。terminal.read 从 cursor 增量读取，按返回的 cursor 继续。保留约 2 MiB 输出，truncated 提示早期数据已丢失，base64 保留原始字节。
-- sftp.open 返回独立面板 id。建议始终使用绝对路径。sftp.copy 的 id 与 target 分别为源和目标面板 ID，path 与 dest 均为完整文件名。每个面板同一时间执行一个文件操作。
+- sftp.open 返回独立面板 id。建议始终使用绝对路径。sftp.copy 的 id 与 target 分别为源和目标面板 ID，path 与 dest 均为完整文件名。同一面板的目录请求串行处理，传输独立连接。
+- sftp.upload 的 conflict 默认为 fail。ask 遇到同名项时返回 conflict 和 replaceable，否则直接上传。duplicate 自动编号，replace 仅在授权后使用。sftp.preview 提供十六进制预览，sftp.chmod 的 mode 为八进制字符串。
 - sftp.read 同时返回 text 和 revision。覆盖时建议传 overwrite=true 和原 revision。returnRevision=true 可取得写入后的版本。
 - archive.list 传 id、path，返回 entries、revision 和 readonly。archive.read 再传 entry 和 revision 读取内容。archive.save 使用相同参数，另传 text 和同目录新包的完整 dest 路径，必须提供源包 revision。
 - group.create 接收 label，group.rename 接收 label 和 newLabel，group.delete 接收 label 与 confirm=true。app.state 的 groups 包含空分组。
